@@ -14,8 +14,11 @@
 #                          the open (absolute() has no series for the straddle's own Synthetic column, so its FUTURE's own price is used
 #                          as the stand-in: the two track each other closely) ranks at or below the 50th percentile (Q1/Q2: a weak day).
 #                       3. the straddle's V (the straddle cost) % change from today's open is negative.
-#                       4. against the same minute of its previous ABS_DAYS trading days, V's % change from the open ranks at or below the
-#                          50th percentile (Q1/Q2).
+#                       4. V's % change from the open ranks at or below the 50th percentile against the same minute of its previous V_CYCLES
+#                          EXPIRY CYCLES -- one day per cycle, the day of each whose DAYS TO EXPIRY is nearest today's (V_LEVEL="intradte").
+#                          V is the cost of a straddle, so it is priced off time to expiry: the previous 22 CALENDAR days are 22 different
+#                          DTEs and not one distribution, which is why this filter alone does not use LEVEL/ABS_DAYS. Filter 2 is a plain
+#                          price and keeps the calendar days.
 #                       5. V sits in the LOWER quarter of its own range SO FAR TODAY ((V - today's low) / (today's high - today's low) <= 0.25).
 #                     Everything (1), (3) and (5) is tracked live in the script from the straddle_series table itself; (2) and (4) are
 #                     absolute() reads against the saved straddle_<day>.parquet / candles_<day>.parquet files.
@@ -33,8 +36,11 @@
 #                     {"strategyname": "CrossOrder", "TOKEN": <the CE>, "SIDE": 1|2, "QTY": n lots, "SERVERCODE": 15046, "ACCOUNT": "PRO", "ALGOID": "1"}
 #   Needs             the master, the candles for the FUTURES (candles_start() -- the CE legs' own prices come from fo_market_data, not
 #                     candles, so the options do not need to be in the candles for this script), and the straddle running (straddle_start();
-#                     the script starts it itself if it is not already running) with straddle_<day>.parquet files saved for the ABS_DAYS
-#                     history (absolute_warm() preloads what it can).
+#                     the script starts it itself if it is not already running) with straddle_<day>.parquet files saved for the history
+#                     (absolute_warm() preloads what it can): ABS_DAYS days back for filter 2, and far enough for V_CYCLES expiry cycles
+#                     for filter 4 -- about V_CYCLES weeks for a weekly expiry, V_CYCLES MONTHS for a monthly one. A cycle with no saved
+#                     day is a NaN that filter 4 counts as missing, and absolute()'s min_valid (half of n by default) then refuses the
+#                     trade rather than ranking against two days: with monthly underlyings, keep V_CYCLES to what is really saved.
 #
 # EVERYTHING is inside the function run_dipbounce() (not named like the strategy: its console window is published under the strategy name):
 # the terminal has ONE set of names shared by every script you paste. The only names left in the terminal start with dipbounce:
@@ -137,6 +143,8 @@ def run_dipbounce():
     UNDERLYINGS = P["UNDERLYINGS"]
     LEVEL = P["LEVEL"]
     ABS_DAYS = P["ABS_DAYS"]
+    V_LEVEL = P["V_LEVEL"]
+    V_CYCLES = P["V_CYCLES"]
     PCTILE_MAX = P["PCTILE_MAX"]
     V_RANGE_MAX = P["V_RANGE_MAX"]
     WINDOW = (_ptime(P, "WINDOW_START"), _ptime(P, "WINDOW_END"))
@@ -159,6 +167,9 @@ def run_dipbounce():
         raise ValueError("TICK_EXITS must be True: the CE legs' prices come from fo_market_data only (not candles), so it is the only way an open position's exit is ever checked")
     if not (ABS_DAYS == 0 or (isinstance(ABS_DAYS, int) and 1 <= ABS_DAYS <= 400)) or not (0 <= PCTILE_MAX <= 100) or not (0 <= V_RANGE_MAX <= 1):
         raise ValueError("ABS_DAYS must be 0 or a whole number from 1 to 400, PCTILE_MAX must be 0 to 100, V_RANGE_MAX must be 0 to 1")
+    if V_LEVEL not in ("intraday", "intraweek", "intramonth", "intradte") or not (isinstance(V_CYCLES, int) and 1 <= V_CYCLES <= 400):
+        raise ValueError("V_LEVEL must be 'intradte' (one day per expiry cycle, same days to expiry as today -- what V should be ranked against) or one of "
+                          "'intraday' / 'intraweek' / 'intramonth', and V_CYCLES a whole number from 1 to 400")
     if not (STOP_PCT > 0 and WINDOW[0] < EXIT_AT and isinstance(MAX_PORTFOLIOS, int) and MAX_PORTFOLIOS >= 0 and (UNSUB_AFTER_S is None or UNSUB_AFTER_S >= 0)
             and ((TRAIL_TRIGGER_PCT is None) == (PROFIT_LOCK_PCT is None)) and (TRAIL_TRIGGER_PCT is None or TRAIL_TRIGGER_PCT > 0)
             and (TRAIL_STEP_PCT is None or (TRAIL_TRIGGER_PCT is not None and TRAIL_STEP_PCT > 0))):
@@ -335,11 +346,11 @@ def run_dipbounce():
         if ABS_DAYS > 0:
             try:
                 with exec_ctx:                                     # absolute() reads the candles / straddle tables and the saved day files
-                    r_price = absolute("pct_open", LEVEL, f"{name} FUT", ABS_DAYS)
-                    r_v = absolute("v", LEVEL, name, ABS_DAYS, ref="open")
+                    r_price = absolute("pct_open", LEVEL, f"{name} FUT", ABS_DAYS)       # a PRICE: plain calendar days, nothing to do with the expiry
+                    r_v = absolute("v", V_LEVEL, name, V_CYCLES, ref="open")             # V is a straddle's COST: ranked against the same days to expiry, V_LEVEL="intradte"
             except Exception as e:
                 count("ranking errors")
-                print(f"{name}: the 22-day ranking is not available ({e}); no trade this time")
+                print(f"{name}: the ranking of the earlier days is not available ({e}); no trade this time")
                 return
             if r_price[1] < 0 or not (r_price.pctile <= PCTILE_MAX):
                 count("refused by own days (price)")
@@ -669,7 +680,7 @@ def run_dipbounce():
         try:
             for warm_ref in ("open",):
                 absolute_warm("pct", LEVEL, sorted(f"{n} FUT" for n in state), ABS_DAYS, ref=warm_ref)
-            absolute_warm("v", LEVEL, sorted(state), ABS_DAYS, ref="open")
+            absolute_warm("v", V_LEVEL, sorted(state), V_CYCLES, ref="open")           # the V days are the expiry cycles', not the last V_CYCLES days
         except Exception as e:
             print(f"absolute(): the earlier days could not be preloaded ({e}); they are read at the first signal instead")
     try:

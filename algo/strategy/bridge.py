@@ -44,6 +44,7 @@ class Bridge(Plugin):
         self._nats: NatsService | None = None
         self._enable_cbs: list[Callable[[], None]] = []
         self._halt_cbs: list[Callable[[], None]] = []
+        self._close_cbs: list[Callable[[], None]] = []    # a strategy that closes its OWN positions (the US scripts: a limit order, never a squareup)
         self._hub = None                                  # the shared portfolio states this bridge listens to
         self._unhook: Callable[[], None] | None = None
 
@@ -174,6 +175,27 @@ class Bridge(Plugin):
         self._halt_cbs.append(callback)
         return lambda: self._halt_cbs.remove(callback) if callback in self._halt_cbs else None
 
+    def on_close(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """This strategy closes its OWN positions, so "square up all" (the console / the UI button, exit_all) and algo_stop must NOT send the engine's squareup: they
+        call this instead and wait for it. That is the US scripts' rule -- an exit is always a limit order on a new portfolio, whatever asked for it -- and without
+        this hook an operator's square-up-all would bypass the spread gate, the chase and the exact-quantity logic that the rest of the script is built on.
+        The callback closes everything and returns when it is done (or has given up); it must not raise. Returns an unregister function."""
+        self._close_cbs.append(callback)
+        return lambda: self._close_cbs.remove(callback) if callback in self._close_cbs else None
+
+    def _closed_by_strategy(self, what: str) -> bool:
+        """True when this strategy closes its own positions and has now been asked to: the callbacks are run HERE, in the caller's thread, so that whatever follows
+        (an unsubscribe) only happens once they are done. False when no callback is registered and the caller should square up as before."""
+        if not self._close_cbs:
+            return False
+        self.log.info("%s: this strategy closes its own positions (limit orders, no squareup) -- handing over to it", what)
+        for cb in list(self._close_cbs):
+            try:
+                cb()
+            except Exception:
+                self.log.exception("%s: the strategy's own close failed; NOTHING was squared up, the positions may still be open", what)
+        return True
+
     def send_off(self) -> None:
         """This algo keeps computing signals but sends nothing; other algos are not affected. A swap in flight finishes."""
         self.nats.off(client=self.client)
@@ -262,14 +284,14 @@ class Bridge(Plugin):
         st = self.nats.pf_state(pf, self.user)
         return int(st.option) if st is not None and st.subscribed and st.option is not None else None
 
-    def _unsubscribe_job(self, pf: int, pause: bool = True):
+    def _unsubscribe_job(self, pf: int, pause: bool = True, squareup: bool = True):
         async def job(call: Call) -> None:
             opt = self.subscribed_option(pf)
             if opt is None:
                 return
             steps = ((("pause_unpause", lambda: self._pause(call, pf, "Pause")),) if pause else ()) + (
-                     ("squareup", lambda: call("squareup", None)),
-                     ("unsubscribe", lambda: call("unsubscribe", self._sub(opt))))
+                     (("squareup", lambda: call("squareup", None)),) if squareup else ()) + (
+                     ("unsubscribe", lambda: call("unsubscribe", self._sub(opt))),)
             for cmd, step in steps:
                 reply = await step()
                 if not reply.ok:
@@ -340,8 +362,13 @@ class Bridge(Plugin):
                 self._after_pause(self.nats.unpause(pf, user=self.user, client=self.client), pf, False)
 
     def exit_all(self, pause: bool = True) -> None:
-        """Square up every portfolio. `pause` (default True, the old behaviour): pause it first; False sends the squareup alone, with no pause step."""
+        """Square up every portfolio. `pause` (default True, the old behaviour): pause it first; False sends the squareup alone, with no pause step.
+        A strategy that registered on_close() closes its own positions instead (a limit order, never a squareup) and nothing is sent from here."""
         if not self._guard("exit_all"):
+            return
+        if self._closed_by_strategy("exit_all"):
+            for t in list(self.book.tracked):
+                self.book.set_live(t, None)
             return
         for pf in self.book.all_pfs():
             if not self._dry(f"{'pause + ' if pause else ''}squareup {pf}"):
@@ -358,8 +385,10 @@ class Bridge(Plugin):
             return None
         for cb in list(self._halt_cbs):
             cb()
+        closed = self._closed_by_strategy("unsubscribe_all")       # it closed its own positions with limit orders: the portfolios are then unsubscribed, not squared up
         pfs = self.book.current_pfs()
-        futures = [self.nats.submit(pf, self._unsubscribe_job(pf, pause), user=self.user, client=self.client, label="unsubscribe") for pf in pfs]
+        futures = [self.nats.submit(pf, self._unsubscribe_job(pf, pause and not closed, squareup=not closed),
+                                    user=self.user, client=self.client, label="unsubscribe") for pf in pfs]
         for t in list(self.book.tracked):
             self.book.set_live(t, None)
         self.log.info("unsubscribing %d portfolio(s), watch the log", len(pfs))

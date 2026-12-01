@@ -1,9 +1,29 @@
-"""Shared fixtures: a small synthetic contract master (no Deephaven, no files)."""
+"""Shared fixtures: a small synthetic contract master (no Deephaven, no files), and the timer sweep below."""
 import sys
+import threading
 from pathlib import Path
 
 import pandas as pd
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_timer_outlives_its_test():
+    """Cancel every timer a test leaves running.
+
+    The live scripts schedule their unsubscribes with threading.Timer (UNSUB_AFTER_S, a minute). A test ends long
+    before that, so without this the timer wakes up inside a LATER test and sends: a stack trace caught
+    13_india_directional_crossorder.py's release() sending `unsubscribe PF 1001` in the middle of a
+    test_us_directional test, which 13 and 14 share the strategy name "directional" with. That made unrelated
+    tests fail at random, differently on every run.
+
+    The US scripts refuse to act once their paste is no longer the live one; the others still rely on being
+    stopped, which a test does not do. One sweep here keeps every module honest, whatever the script does.
+    """
+    yield
+    for t in threading.enumerate():
+        if isinstance(t, threading.Timer):
+            t.cancel()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

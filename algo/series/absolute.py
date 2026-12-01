@@ -22,6 +22,12 @@
     level    "intraday"   the same session minute of the previous n trading days              (open / VWAP restart every day)
              "intraweek"  the same weekday and session minute of the previous n weeks         (open / VWAP restart every week)
              "intramonth" the same trading-day-of-the-month and minute of the previous n months   (open / VWAP restart every month)
+             "intradte"   the same minute of ONE day out of each of the previous n EXPIRY CYCLES of that symbol: the day of that cycle whose DAYS TO EXPIRY is
+                          nearest today's (its open / VWAP / previous close are a day's, exactly as "intraday"). For a series priced off time to expiry -- an IV,
+                          or a straddle's cost V -- the previous n calendar days are n DIFFERENT DTEs, which is not one distribution; this compares like with like.
+                          A plain price needs none of it: keep "intraday" there. Which cycle a day belongs to is the expiry of the FUTURE that is the nearest on
+                          that day (in India a stock's future and its options share it), read from the day file's own contract names. So n counts CYCLES, not days:
+                          n=12 weekly cycles reach back about 12 weeks of saved files, n=12 monthly ones about 12 months.
     symbol   "RELIANCE" (cash), "NIFTY FUT" (the nearest future, rolling), "NIFTY 27OCT26 FUT" (that contract); for "iv" the underlying
 
 Time is the exchange's own clock in SESSION MINUTES (minutes since the session opens, from the exchange time zone), never a position in an array and never UTC:
@@ -44,7 +50,9 @@ from datetime import date, datetime, timedelta
 import numpy as np
 
 SERIES = ("pct", "iv", "v", "pct_open", "pct_vwap", "volume", "turnover")   # pct_open / pct_vwap are "pct" with ref="open" / "vwap"; "volume" and "turnover" take no ref
-LEVELS = ("intraday", "intraweek", "intramonth")
+LEVELS = ("intraday", "intraweek", "intramonth", "intradte")
+PERIOD_LEVELS = ("intraday", "intraweek", "intramonth")             # the levels that define the period an open / a VWAP belongs to. "intradte" only chooses WHICH days
+                                                                    # to compare; each of them is a plain day, so everything after that choice treats it as "intraday"
 NAN = float("nan")
 _FUT = re.compile(r"^(?P<und>.+?) (?P<exp>\d{2}[A-Z]{3}\d{2}) FUT$")
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
@@ -295,6 +303,12 @@ def ref_label(ref: "tuple | None", clock) -> "str | None":
 
 
 # ---- periods --------------------------------------------------------------------------------------------------------------------------
+def base_level(level: str) -> str:
+    """The period a VALUE of one of the chosen days belongs to. "intradte" chooses which days to compare; each of them is still a plain day, so its open, its VWAP and
+    its previous close are a day's, exactly as "intraday"."""
+    return "intraday" if level == "intradte" else level
+
+
 def period_key(level: str, d: date):
     return d if level == "intraday" else (d.isocalendar()[:2] if level == "intraweek" else (d.year, d.month))
 
@@ -639,10 +653,12 @@ class AbsoluteService:
         return build_iv_day(np.asarray(r[0], dtype=np.int64) - self.clock.start, r[1], self.clock.slots, self.iv_max_age)
 
     # ---- which days ------------------------------------------------------------------------------------------------------------------
-    def _targets(self, level: str, n: int, today: date, days: list[str]) -> list["str | None"]:
+    def _targets(self, level: str, n: int, today: date, days: list[str], spec=None) -> list["str | None"]:
         """The n dates to compare with, oldest first; None where that period has no such day."""
         before = [d for d in days if d < today.isoformat()]
         have = set(before)
+        if level == "intradte":
+            return self._dte_targets(n, today, before, spec)
         if level == "intraday":
             out = before[-n:]
             return [None] * (n - len(out)) + out
@@ -656,6 +672,43 @@ class AbsoluteService:
             month = [d for d in before if d[:7] == f"{y:04d}-{m:02d}"]
             out.append(month[t - 1] if len(month) >= t else None)
         return out
+
+    def _expiry_on(self, spec, d: str, today: str) -> "date | None":
+        """Which expiry cycle day `d` belongs to: the expiry of the FUTURE of that underlying that is the nearest (not yet expired) on that day. The day file's own
+        contract names carry it, and the nearest one is already resolved and cached per file for rolling symbols like "NIFTY FUT", so this adds no read of its own.
+        None when that day's file holds no contract of the underlying; such a day is then simply not used."""
+        fut = ("fut", underlying_of(spec))
+        got = self.contract_of_today(fut, d) if d == today and self.contract_of_today is not None else None
+        if got is None:
+            find = getattr(self.source, "contract_of", None)
+            got = find(d, fut) if find is not None else None
+        return future_expiry(got[1]) if got and got[0] == "exact" else None
+
+    def _dte_targets(self, n: int, today: date, before: list[str], spec) -> list["str | None"]:
+        """One day out of each of the previous n expiry cycles of this symbol: the day of that cycle whose days to expiry is NEAREST today's. Oldest first, padded with
+        None when the saved files do not reach back n cycles. The days are walked newest first and the walk stops as soon as an (n+1)-th cycle appears, so a short
+        look-back does not read the whole archive. Where two days of a cycle are equally far from today's DTE the later one (the smaller DTE) is kept."""
+        if spec is None:
+            raise ValueError("level 'intradte' needs the symbol: which expiry cycle a day belongs to is the symbol's own")
+        tstr = today.isoformat()
+        now_expiry = self._expiry_on(spec, tstr, tstr)
+        if now_expiry is None:                                       # no contract today: there is no cycle to match the earlier days against
+            return [None] * n
+        want = (now_expiry - today).days                             # today's own days to expiry
+        best: dict = {}                                              # expiry -> (how far that cycle's best day is from today's DTE, the day itself)
+        for d in reversed(before):
+            e = self._expiry_on(spec, d, tstr)
+            if e is None or e >= now_expiry:                         # no contract that day, or a day of today's OWN cycle
+                continue
+            gap = abs((e - date.fromisoformat(d)).days - want)
+            if e not in best:
+                if len(best) == n:                                   # every cycle newer than this one has now been seen whole: nothing older is needed
+                    break
+                best[e] = (gap, d)
+            elif gap < best[e][0]:
+                best[e] = (gap, d)
+        out = [best[e][1] for e in sorted(best)]
+        return [None] * (n - len(out)) + out
 
     def _period_prev(self, level: str, d: str, days: list[str]) -> list[str]:
         """The trading days of d's week / month that come before d (none for intraday)."""
@@ -788,9 +841,10 @@ class AbsoluteService:
         slot = min(max(raw_slot, 0), self.clock.slots - 1)           # before the open: the first slot; after the close: the last
         info = dict(series=series, level=level, symbol=symbol, minute=slot, n=n, ref=ref_label(rf, self.clock))
         days = self.days("straddle" if kind in ("iv", "v") else "candles")
-        targets = self._targets(level, n, date.fromisoformat(today), days)
-        hist = np.array([NAN if d is None else self._value_at(kind, rf, level, spec, d, slot, days, today) for d in targets], dtype=np.float64)
-        cur = float(now) if now is not None else self._value_at(kind, rf, level, spec, today, slot, days, today)
+        targets = self._targets(level, n, date.fromisoformat(today), days, spec)
+        blevel = base_level(level)                                   # which days to compare is settled above; each of them is then read as a plain day
+        hist = np.array([NAN if d is None else self._value_at(kind, rf, blevel, spec, d, slot, days, today) for d in targets], dtype=np.float64)
+        cur = float(now) if now is not None else self._value_at(kind, rf, blevel, spec, today, slot, days, today)
         valid = hist[np.isfinite(hist)]
         need = self.min_valid if self.min_valid is not None else max(1, math.ceil(n / 2))
         if cur == cur and valid.size >= need:
@@ -800,14 +854,15 @@ class AbsoluteService:
             idx, pctile = -1, NAN
         return Absolute(hist, idx, now=cur, n_valid=int(valid.size), pctile=pctile, dates=targets, today=today, **info)
 
-    def _needed_days(self, kind: str, ref, level: str, n: int, today: date, days: list[str]) -> list[str]:
+    def _needed_days(self, kind: str, ref, level: str, n: int, today: date, days: list[str], spec=None) -> list[str]:
         """Every saved date whose data one absolute() call needs: the n targets and what each reference needs besides (the earlier days of a week / month, the previous day)."""
         need: set = set()
-        for d in self._targets(level, n, today, days):
+        blevel = base_level(level)
+        for d in self._targets(level, n, today, days, spec):
             if d is not None:
                 need.add(d)
-                need.update(self._ref_days(ref, level, d, days))
-        need.update(self._ref_days(ref, level, today.isoformat(), days))
+                need.update(self._ref_days(ref, blevel, d, days))
+        need.update(self._ref_days(ref, blevel, today.isoformat(), days))
         return sorted(need)
 
     def warm(self, series: str, level: str, symbols, n: int = 22, ref=None, at=None) -> int:
@@ -819,7 +874,13 @@ class AbsoluteService:
         specs = list(dict.fromkeys(parse_symbol(s) for s in symbols))
         today = self.clock.date_of(self._when(at))
         days = self.days("straddle" if kind in ("iv", "v") else "candles")
-        needed = [d for d in self._needed_days(kind, rf, level, n, date.fromisoformat(today), days) if d != today]
+        if level == "intradte":                                      # the days are the symbol's OWN expiry cycles, so each symbol brings its own set
+            union: set = set()
+            for sp in specs:
+                union.update(self._needed_days(kind, rf, level, n, date.fromisoformat(today), days, sp))
+            needed = sorted(d for d in union if d != today)
+        else:
+            needed = [d for d in self._needed_days(kind, rf, level, n, date.fromisoformat(today), days) if d != today]
         per_symbol = max(1, len(needed)) * (self.clock.slots * (4 if kind in ("iv", "v") else 12) + 200)          # bytes of cache one symbol needs for this call
         room = max(1, int(self.cache.max_bytes * 0.9 // per_symbol))
         if len(specs) > room:                                       # warming more than the cache holds would push out what was just loaded
@@ -880,8 +941,10 @@ class AbsoluteService:
         reference point are the same for all (`ref`: the open / VWAP of the day, week or month, the previous close, N minutes ago, a fixed time; the IV of the underlying).
         `now=` gives the symbol's value yourself. basket=None: the basket the symbol is defined in (baskets.txt); a name or a list: that basket, which may or may not hold it."""
         kind, rf = self._split(series, ref)
-        if level not in LEVELS:
-            raise ValueError(f"level must be one of {LEVELS}, got {level!r}")
+        if level not in PERIOD_LEVELS:                              # relative() ranks the symbol against its basket NOW and reads no earlier day, so "intradte"
+            raise ValueError(f"level must be one of {PERIOD_LEVELS}, got {level!r}"                      # (which only chooses earlier days) has nothing to choose here
+                             + (". 'intradte' picks WHICH earlier days to compare with, which relative() does not do: use absolute('v', 'intradte', ...) for that"
+                                if level == "intradte" else ""))
         target = parse_symbol(symbol)
         basket_name = None
         if basket is None:                                          # the basket the symbol is defined in

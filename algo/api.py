@@ -25,7 +25,7 @@ from algo.lookup import (contract, contracts, expiries, last_candles, last_price
                          strikes)
 from algo.data.master import Master
 from algo.data.store import DEFAULT_TABLES, PREFIX, Eod, make_store, normalise_day, save_tables
-from algo.automation import (algo_exit, algo_pause, algo_portfolios, algo_sending, algo_start, algo_stop, algo_unpause,
+from algo.automation import (algo_exit, algo_on_close, algo_pause, algo_portfolios, algo_sending, algo_start, algo_stop, algo_unpause,
                              algo_unsubscribe, pf_activate, pf_assign, pf_allowed, pf_cooling, pf_leg, pf_mark, pf_track, watch)
 from algo.series.straddle import Straddle, StraddleConfig
 from algo.strategy.registry import PortfolioRegistry
@@ -124,7 +124,9 @@ def absolute(series: str, level: str, symbol: str, n: int = 22, ref=None, now: "
         "prev_close"  the last value of the previous trading day
         "10min"       10 minutes ago (any number of minutes: "1min" ... "389min")
         "09:30"       a fixed time of the day (exchange time): the value at that minute; NaN before that time has come
-    level: "intraday" (same minute, previous n days) | "intraweek" (same weekday and minute, previous n weeks) | "intramonth" (same trading day of the month and minute, previous n months).
+    level: "intraday" (same minute, previous n days) | "intraweek" (same weekday and minute, previous n weeks) | "intramonth" (same trading day of the month and minute, previous n months) |
+           "intradte" (same minute of one day per expiry cycle: the day of each of the previous n cycles whose DAYS TO EXPIRY is nearest today's. For "iv" and "v", which are
+           priced off time to expiry, the previous n calendar days are n different DTEs and not one distribution; a plain price needs none of it. n counts CYCLES, not days).
     symbol (the instrument is exactly what you write; nothing falls back to another):
         "SBIN"               the cash stock, its own history
         "SBIN FUT"           the nearest future that has not expired, on each day (it rolls: last month's contract on the days it was the nearest)
@@ -716,7 +718,7 @@ GROUPS = {
     "NATS (commands)": ("nats_start", "nats_connect", "nats_add_user", "nats_restart", "nats_stop", "nats_send", "pf_subscribe", "pf_pause",
                         "pf_unpause", "pf_squareup", "pf_unsubscribe", "pf_apply", "nats_block", "nats_unblock"),
     "AUTOMATIONS (a script you write)": ("algo_start", "algo_stop", "pf_track", "pf_assign", "pf_activate", "pf_leg", "pf_mark", "pf_cooling", "pf_allowed",
-                                         "algo_sending", "watch", "algo_portfolios", "algo_pause", "algo_unpause", "algo_exit", "algo_unsubscribe"),
+                                         "algo_sending", "watch", "algo_portfolios", "algo_pause", "algo_unpause", "algo_exit", "algo_unsubscribe", "algo_on_close"),
     "ABSOLUTE / RELATIVE (now vs before, now vs a basket)": ("absolute", "relative", "basket", "absolute_warm", "absolute_settings"),
     "CONSOLE (one window per strategy)": ("console_open",),
     "START THE DAY BY ITSELF": ("day_auto",),
@@ -745,7 +747,7 @@ FUNCTIONS = (master_build, contract, contracts, expiries, strikes, nearest_strik
              pf_subscribe, pf_pause, pf_unpause, pf_squareup, pf_unsubscribe, pf_apply, nats_block, nats_unblock,
              registry_start, registry_connect, registry_stop, pf_create, pf_register, pf_list, algo_start, algo_stop, pf_track,
              pf_assign, pf_activate, pf_leg, pf_mark, pf_cooling, pf_allowed, algo_sending, watch, algo_portfolios, algo_pause, algo_unpause, algo_exit,
-             algo_unsubscribe, console_open, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
+             algo_unsubscribe, algo_on_close, console_open, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
 
 
 def install(ns: dict, market: "str | None" = None, paths: Paths | None = None, level: int = logging.INFO) -> App:

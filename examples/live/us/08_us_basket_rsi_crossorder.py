@@ -156,6 +156,7 @@ def run_meanrevert():
     MAX_PORTFOLIOS = P["MAX_PORTFOLIOS"]
     UNSUB_AFTER_S = P["UNSUB_AFTER_S"]
     EXIT_SETTLE_TRIES = P["EXIT_SETTLE_TRIES"]
+    CLOSE_WAIT_S = P["CLOSE_WAIT_S"]
     TICK_EXITS = P["TICK_EXITS"]
     FEED_TABLE = P["FEED_TABLE"]
     SPREAD_MAX = P["SPREAD_MAX"]
@@ -194,6 +195,8 @@ def run_meanrevert():
     nats_connect(user=USER, client=STRATEGY)                       # only checks the NATS service is up and this user may send
     registry_connect()                                             # ... and the portfolio registry. Neither starts anything.
     algo_start(USER, STRATEGY)                                     # its book (portfolio numbers) and its own sending switch, which starts OFF
+    my_app, my_run = current(), current().get(STRATEGY)            # THIS paste's session and automation. A release timer checks BOTH before it sends: current()
+                                                                   # may by then be another session altogether (a restart), whose portfolios are not ours to touch
     for name, members in BASKETS.items():
         try:
             basket(name, members)                                  # saved in baskets.txt; the ranking below uses the list itself, so a read-only folder does not matter
@@ -420,6 +423,7 @@ def run_meanrevert():
         return abs(ref - ltp) / float(div) <= SPREAD_MAX
 
     live = set()                                                   # portfolios this script holds in the engine: open positions, and closed ones waiting for their unsubscribe
+    pf_token = {}                                                  # pf -> the token it trades: release() needs both, and the chase entry is gone by then
     pf_side = {}                                                   # pf -> the side that OPENS exposure on it (1 BUY, 2 SELL). on_trade nets every fill against it, so a
                                                                    # closing fill (a console "Square off all", or the LimitOrder plugin's own SquareUpEvent order) SUBTRACTS.
 
@@ -431,6 +435,57 @@ def run_meanrevert():
         except Exception:
             return None
     at_limit_said = []                                             # the "at the limit" message is printed once until a slot frees
+
+    timers = set()                                                 # the release timers that have not fired yet, so stop() can cancel them
+
+    def later(fn, *args):
+        """Run fn(*args) UNSUB_AFTER_S from now, on a timer THIS script can cancel. A stopped or re-pasted script must not leave release
+        timers behind: they wake up a minute later and send (an unsubscribe, a cancel) on portfolios it no longer owns."""
+        delay = UNSUB_AFTER_S if UNSUB_AFTER_S is not None else 60.0
+
+        def fire():
+            timers.discard(timer)
+            if current() is not my_app or my_app.get(STRATEGY) is not my_run:   # replaced (pasted again), stopped, or a whole new session: this timer's
+                return                                             # portfolios are not ours to touch any more, and sending now would surprise whoever owns them
+            fn(*args)
+
+        timer = threading.Timer(delay, fire)
+        timer.daemon = True
+        timers.add(timer)
+        timer.start()
+        return timer
+
+    def release_entry(pf, token, qty, attempt=1):
+        """The ENTRY portfolio, UNSUB_AFTER_S after its ack -- the same discipline release_exit() uses for the exit's. An unsubscribe destroys the plugin
+        instance and any order still working with it, so this only lets go once the entry has actually filled; while the fills are short it waits again (up
+        to EXIT_SETTLE_TRIES waits in all), and after that it cancels whatever is still resting and keeps only what really filled. Letting the entry PF go
+        is what frees its MAX_PORTFOLIOS slot: the position is then held with no plugin of its own, and its exit is a NEW portfolio either way."""
+        got = filled.get(pf, 0)
+        pos = position.get(token)
+        if pos is None or pos.get("pf") != pf:                     # the position is already gone (its exit filled, or the entry failed): just let the slot go
+            chase.pop(pf, None)
+            release(pf, token)
+            return
+        if got >= qty:                                             # filled in full: the position is open and this portfolio has nothing left to do
+            chase.pop(pf, None)
+            release(pf, token)
+            return
+        if attempt < EXIT_SETTLE_TRIES:
+            print(f"{symbol_of[token]}: entry PF {pf} has filled {got} of {qty}; waiting before its unsubscribe ({attempt} of {EXIT_SETTLE_TRIES})")
+            later(release_entry, pf, token, qty, attempt + 1)
+            return
+        chase.pop(pf, None)
+        send_cancel(pf)                                            # whatever is still resting goes, then the slot
+        release(pf, token)
+        if got <= 0:                                               # nothing filled at all: there is no position to exit later
+            position.pop(token, None)
+            entered.discard(token)
+            last_fail[token] = time.time()
+            maybe_untrack(token)
+            print(f"{symbol_of[token]}: entry PF {pf} never filled after {EXIT_SETTLE_TRIES} waits; cancelled, nothing is open")
+        else:
+            pos["qty"] = got                                       # a part fill IS the position: the exit closes exactly this
+            print(f"{symbol_of[token]}: entry PF {pf} filled {got} of {qty} after {EXIT_SETTLE_TRIES} waits; the rest is cancelled, {got} is open")
 
     def release_exit(pf, token, qty, attempt=1):
         """The exit portfolio, UNSUB_AFTER_S after its ack. An unsubscribe destroys the plugin instance and any order still working with it, so this only lets go once
@@ -448,10 +503,7 @@ def run_meanrevert():
             return
         if attempt < EXIT_SETTLE_TRIES:
             print(f"{symbol_of[token]}: exit PF {pf} has filled {got} of {qty}; waiting before its unsubscribe ({attempt} of {EXIT_SETTLE_TRIES})")
-            timer = threading.Timer(UNSUB_AFTER_S if UNSUB_AFTER_S is not None else 60.0,
-                                    release_exit, (pf, token, qty, attempt + 1))
-            timer.daemon = True
-            timer.start()
+            later(release_exit, pf, token, qty, attempt + 1)
             return
         chase.pop(pf, None)
         send_cancel(pf)                                            # whatever is still resting goes, then the slot
@@ -476,6 +528,7 @@ def run_meanrevert():
             svc = current().get("nats") or NO_SERVICE
             fut = svc.unsubscribe(pf, token, user=USER, client=STRATEGY)
             fut.add_done_callback(lambda f: (live.discard(pf), at_limit_said.clear()))
+            return fut
         except Exception as e:
             print(f"{STRATEGY}: PF {pf} could not be unsubscribed ({e}); it keeps its slot until the stop")
 
@@ -603,6 +656,7 @@ def run_meanrevert():
         price = best_price(token, side)
         live.add(pf)
         pf_side[pf] = side
+        pf_token[pf] = token
         entered.add(token)
         position[token] = {"side": side, "entry": last_px[token], "qty": qty, "pf": pf, "state": "entering", "trailing": False, "lock": None}
         chase[pf] = {"token": token, "side": side, "qty": qty, "price": price, "tries": 0, "kind": "entry",
@@ -635,6 +689,7 @@ def run_meanrevert():
         pf = a["pf"]
         live.add(pf)
         pf_side[pf] = closing_side
+        pf_token[pf] = token
         pos["state"] = "exiting"
         chase[pf] = {"token": token, "side": closing_side, "qty": qty, "price": price, "tries": 0, "kind": "exit",
                      "last": time.time(), "forced": bool(forced)}   # a forced exit chases even while the spread is bad: that is why it was forced
@@ -796,6 +851,7 @@ def run_meanrevert():
         pos = position.get(token)
         if ok and pos is not None:
             pos["state"] = "open"
+            later(release_entry, pos["pf"], token, pos["qty"], 1)     # checks the fills before it lets the entry portfolio go
         else:
             if pos is not None:
                 live.discard(pos["pf"])
@@ -818,10 +874,7 @@ def run_meanrevert():
             if pos is not None:                                    # an ack only says the order is WORKING. The position is NOT dropped here any more: it stays in
                 pos["state"] = "exiting"                           # "exiting" until the fills are in, so an exit that half-fills or never fills cannot be forgotten
                 pos["exit_pf"], pos["exit_qty"] = pf, qty          # while the entry portfolio still holds the shares
-            timer = threading.Timer(UNSUB_AFTER_S if UNSUB_AFTER_S is not None else 60.0,
-                                    release_exit, (pf, token, qty, 1))              # checks the fills before it lets the portfolio go
-            timer.daemon = True
-            timer.start()
+            later(release_exit, pf, token, qty, 1)              # checks the fills before it lets the portfolio go
         else:
             live.discard(pf)
             chase.pop(pf, None)
@@ -872,9 +925,9 @@ def run_meanrevert():
     stopping = []                                                  # set once the time exit has started the stop
 
     def time_stop():
-        """The time exit: what stop() does by hand. algo_stop pauses and squares up every portfolio of this strategy, unsubscribes them a minute later (so the plugin can send and
-        fill its closing order first) and stops the automation. It refuses while sending is OFF; it is then said, and stop() can be run by hand."""
-        print(f"{STRATEGY}: time exit {EXIT_AT:%H:%M}: pausing, squaring up and unsubscribing every portfolio, then stopping")
+        """The time exit: what stop() does by hand -- the SAME limit-order exit as a stop-loss or a target, never a squareup. stop() arms an exit for every open position,
+        waits up to CLOSE_WAIT_S for the fills, then stops the automation; each portfolio is unsubscribed UNSUB_AFTER_S after it is done with, by its own timer."""
+        print(f"{STRATEGY}: time exit {EXIT_AT:%H:%M}: closing every open position with a limit order (never a squareup), then unsubscribing and stopping")
         try:
             stop()
         except Exception as e:
@@ -911,6 +964,72 @@ def run_meanrevert():
         for token in list(position):
             arm_exit(token, "exit_all")
 
+    def pump_pending():
+        """One pass of what the tick listener does for a pending EXIT: fire it as soon as the spread is good, force it once its deadline has passed, and
+        re-price whatever is already chasing. close_out() calls this itself so that a close-out never waits on the next tick to arrive."""
+        for tok, px in list(pending_exit.items()):
+            pos = position.get(tok)
+            closing_side = 2 if pos["side"] == 1 else 1 if pos is not None else None
+            if closing_side is None:
+                pending_exit.pop(tok, None)
+                continue
+            if spread_ok(tok, closing_side):
+                pending_exit.pop(tok, None)
+                fire_exit(tok, px["qty"])
+            elif time.time() >= px["deadline"]:
+                pending_exit.pop(tok, None)
+                fire_exit(tok, px["qty"], forced=True)
+        for pf in list(chase):
+            chase_check(pf)
+
+    def release_remaining():
+        """At the stop: let go of every portfolio this script still holds. The release timers are cancelled around here and the stop no longer
+        unsubscribes anything by itself, so nothing else would ever do it. A portfolio whose position is STILL OPEN is deliberately left alone --
+        its order is the only thing working to close it, and an unsubscribe would destroy that order along with the plugin instance."""
+        busy = {p["pf"] for p in position.values()} | {p["exit_pf"] for p in position.values() if p.get("exit_pf")}
+        futures = []
+        for pf in sorted(live - busy):
+            if pf in chase:                                        # something may still be resting on it: the plugin's only cancel path
+                chase.pop(pf, None)
+                send_cancel(pf)
+            token = pf_token.get(pf)
+            if token is None:
+                print(f"{STRATEGY}: PF {pf} has no token recorded, so it cannot be unsubscribed from here; do it from the console")
+                continue
+            fut = release(pf, token)
+            if fut is not None:
+                futures.append(fut)
+        if futures:
+            from concurrent.futures import wait as _wait                 # the unsubscribes are queued on the NATS lanes: wait for them HERE, because the
+            _, pending = _wait(futures, timeout=15.0)                    # very next thing the stop does is switch sending OFF, which would refuse them
+            if pending:
+                print(f"{STRATEGY}: {len(pending)} of {len(futures)} unsubscribe(s) had not gone out after 15s; check the log and the console")
+        if busy:
+            print(f"{STRATEGY}: {len(busy)} portfolio(s) left subscribed because their position is still open: " + ", ".join(str(p) for p in sorted(busy)))
+
+    def close_out(why):
+        """Close every open position with THIS script's own exit -- a limit order on a new portfolio, spread-gated and then forced, exactly as a stop-loss or a
+        target would -- and never the engine's squareup. Called by stop() (and so by the time exit) BEFORE the listeners go, because it is the candle and tick
+        listeners that fire a pending exit and then chase it. Returns the names of whatever is still open when the wait runs out."""
+        if not position:
+            return []
+        print(f"{STRATEGY}: {why}: closing {len(position)} position(s) with limit orders (waiting up to {CLOSE_WAIT_S:g}s for the fills)")
+        for token in list(position):
+            arm_exit(token, why)
+        wait_spread = min(SPREAD_WAIT_S, CLOSE_WAIT_S / 2.0)        # the spread still gets its chance, but a close-out cannot spend the whole CLOSE_WAIT_S waiting for it
+        for px in pending_exit.values():
+            px["deadline"] = min(px["deadline"], time.time() + wait_spread)
+        deadline = time.time() + CLOSE_WAIT_S
+        while time.time() < deadline and (position or pending_exit) and current() is my_app and my_app.get(STRATEGY) is my_run:   # a close-out of a script
+                                                                                                             # replaced must stop, not go on sending
+            pump_pending()                                         # the same spread gate and chase the tick listener runs, driven from here: a close-out must not
+            time.sleep(1.0)                                        # depend on a tick arriving (a quiet book at 15:55 would otherwise leave the position open)
+        left = [symbol_of[t] for t in position]
+        if left:
+            print(f"{STRATEGY}: STILL OPEN after {CLOSE_WAIT_S:g}s: {', '.join(left)}. Nothing was squared up (this script only ever exits with limit orders): "
+                  f"close them from the console, or run {STRATEGY}_exit_all() again")
+        return left
+
     def status():
         print(f"{STRATEGY}: sending {'ON' if algo_sending(STRATEGY) else 'OFF'}, {len(position)} open position(s), baskets {', '.join(f'{n} ({len(m)})' for n, m in BASKETS.items())}")
         for token, p in position.items():
@@ -926,13 +1045,22 @@ def run_meanrevert():
     trade_listener = [start_trade_listener()]                      # [handle], mutable so on_candle can retry it later if it was not there yet when this started
 
     def stop():
+        close_out("stop")                                          # FIRST, with the listeners still running: the exits are limit orders and need the ticks to chase them
+        for timer in list(timers):                                 # then the timers: they are superseded by the release below, and none may outlive this script
+            timer.cancel()
+        timers.clear()
+        release_remaining()                                        # the stop unsubscribes its own portfolios: no timer is left to do it, and algo_stop below will not
         listener.stop()
         if trade_listener[0] is not None:
             trade_listener[0].stop()
         if tick_state:
             tick_state[1].stop()
             tick_jobs.put(None)
-        algo_stop(STRATEGY, pause=False)                           # square up + unsubscribe every portfolio (no pause step), wait for it, then stop (refuses while sending is OFF)
+        algo_stop(STRATEGY, unsubscribe=False)                     # NO squareup and no unsubscribe-all: every position was closed above with a limit
+                                                               # order, and each portfolio is unsubscribed UNSUB_AFTER_S after it is
+                                                               # done with, by its own release_entry / release_exit timer
+
+    algo_on_close(STRATEGY, lambda: close_out("square up all"))     # the console's / the UI's square-up-all (and algo_stop) close with THIS exit, not with a squareup
 
     shared = globals()
     shared["meanrevert_status"], shared["meanrevert_exit_all"], shared["meanrevert_stop"] = status, exit_all, stop

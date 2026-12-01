@@ -2,6 +2,7 @@
 Real registry, book, bridge and NATS service; fake wire and fake Deephaven listener; relative() returns the real Relative type; the history files are real Parquet."""
 import ast
 import re
+import threading
 import time
 
 import numpy as np
@@ -270,7 +271,10 @@ def test_no_entry_is_made_once_the_time_exit_has_come_even_inside_the_window(tmp
     svc.on_stop()
 
 
-def test_at_the_time_exit_the_automation_is_stopped_like_algo_stop_on_the_next_candle(tmp_path, fake_dh, monkeypatch):
+def test_at_the_time_exit_nothing_is_squared_up_and_the_portfolio_goes_on_its_own_timer(tmp_path, fake_dh, monkeypatch):
+    """The owner's rule: this script NEVER squares up. An exit is always a limit order on a new portfolio -- a stop, a target,
+    exit_all, the console's square-up-all or the time exit, all the same -- and each portfolio is unsubscribed UNSUB_AFTER_S
+    after it is done with, by its own release_entry / release_exit timer, not by the stop."""
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
     now = datetime.now(ZoneInfo("America/New_York"))
@@ -279,7 +283,9 @@ def test_at_the_time_exit_the_automation_is_stopped_like_algo_stop_on_the_next_c
     when = (now + timedelta(seconds=5)).time()
     last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
     ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch, exit_at=f"dtime({when.hour}, {when.minute}, {when.second})",
-                                                    **{"algo_start(USER, STRATEGY)": "algo_start(USER, STRATEGY, squareup_settle_s=0)"})            # no wait between squareup and unsubscribe here
+                                                    **{"algo_start(USER, STRATEGY)": "algo_start(USER, STRATEGY, squareup_settle_s=0)",
+                                                       "UNSUB_AFTER_S = P[\"UNSUB_AFTER_S\"]": "UNSUB_AFTER_S = 1.0",          # the release timers fire inside the test
+                                                       "CLOSE_WAIT_S = P[\"CLOSE_WAIT_S\"]": "CLOSE_WAIT_S = 3.0"})            # and the close-out does not hold it up
     entry = last - 0.25
     feed(fake_dh, [entry])
     assert wait_for(lambda: len(wire.sent) == 1) and wire.sent[0][1] == "subscribe"               # the entry, before the exit time
@@ -292,11 +298,8 @@ def test_at_the_time_exit_the_automation_is_stopped_like_algo_stop_on_the_next_c
         time.sleep(0.1)
     time.sleep(0.2)
     feed(fake_dh, [entry * 1.001], first=2)                                                        # the next candle after the exit time
-    assert wait_for(lambda: any(lab == "unsubscribe" for _, lab, _ in wire.sent))
-    # the resting order is re-priced while it waits, so "apply" may appear in between; what matters is the
-    # closing sequence algo_stop sends, in order. 08 stops with pause=False, so the pause step is optional.
-    stop_seq = [lab for _, lab, _ in wire.sent if lab in ("pause_unpause:Pause", "squareup", "unsubscribe")]
-    assert stop_seq in (["squareup", "unsubscribe"], ["pause_unpause:Pause", "squareup", "unsubscribe"]), stop_seq
+    assert wait_for(lambda: any(lab == "unsubscribe" for _, lab, _ in wire.sent))                  # the ENTRY's own release timer lets its portfolio go
+    assert not any(lab == "squareup" for _, lab, _ in wire.sent), [lab for _, lab, _ in wire.sent]  # ... and nothing was ever squared up
     assert {subj for subj, lab, _ in wire.sent if lab != "subscribe"} == {"cmd.hft.1001"}           # all of it on the entry's portfolio
     assert wait_for(lambda: "meanrevert" not in app.plugins)                                         # and the automation itself is stopped
     svc.on_stop()
@@ -395,4 +398,68 @@ def test_a_ranking_that_fails_is_counted_said_in_one_line_and_tried_again(tmp_pa
     assert out.count("the ranking is not available") == 1 and "Traceback" not in out and "trying again" in out
     # the spread-gated script ARMS the entry and sends it on the first tick whose spread is ok, so its count is "armed"
     assert "ranking errors 1" in out and "signals" in out and ("entered 1" in out or "armed 1" in out)
+    svc.on_stop()
+
+
+def test_square_up_all_from_the_console_closes_with_this_scripts_own_limit_order(tmp_path, fake_dh, monkeypatch):
+    """The owner's rule reaches the operator's button too: algo_exit (what "square up all" on the UI calls) hands over to the
+    strategy through the bridge's on_close hook, so the position is closed with the same spread-gated limit order on a new
+    portfolio, for exactly the quantity that filled -- not with the engine's squareup."""
+    from algo.api import algo_exit
+    last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
+    ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch,
+                                              **{'CLOSE_WAIT_S = P["CLOSE_WAIT_S"]': "CLOSE_WAIT_S = 5.0"})
+    entry = last - 0.25
+    feed(fake_dh, [entry])
+    assert wait_for(lambda: len(wire.sent) == 1)
+    subject, label, params = wire.sent[0]
+    entry_pf = int(subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + entry_pf, 1, params["QTY"])                            # the entry filled in full
+    time.sleep(0.3)
+
+    done = []
+    closer = threading.Thread(target=lambda: done.append(algo_exit("meanrevert")), daemon=True)   # the console / UI button
+    closer.start()
+    assert wait_for(lambda: len(wire.sent) >= 2, 8.0)
+    ex_subject, ex_label, ex_params = wire.sent[1]
+    assert ex_label == "subscribe"                                                                # a limit order, not a squareup
+    assert int(ex_subject.rsplit(".", 1)[1]) != entry_pf and ex_params["SIDE"] == 2               # new portfolio, opposite side
+    assert ex_params["QTY"] == params["QTY"] and ex_params["strategyname"] == "LimitOrder"        # exactly what filled
+    assert "squareup" not in [lab for _, lab, _ in wire.sent]
+    closer.join(15.0)                                                                             # nothing of this test may still be sending once it ends
+    assert not closer.is_alive()
+    svc.on_stop()
+
+
+def test_the_stop_unsubscribes_the_portfolios_it_still_holds(tmp_path, fake_dh, monkeypatch):
+    """stop() cancels its own release timers and tells algo_stop not to unsubscribe anything, so it must let the
+    portfolios go ITSELF -- otherwise an entry PF whose timer was cancelled, and an exit PF whose timer is blocked
+    because the automation has stopped, both stay subscribed in the engine until somebody notices by hand."""
+    last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
+    ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch,
+                                              **{'CLOSE_WAIT_S = P["CLOSE_WAIT_S"]': "CLOSE_WAIT_S = 5.0",
+                                                 'UNSUB_AFTER_S = P["UNSUB_AFTER_S"]': "UNSUB_AFTER_S = 600.0"})   # long: the timers must NOT be what releases them
+    entry = last - 0.25
+    feed(fake_dh, [entry])
+    assert wait_for(lambda: len(wire.sent) == 1)
+    subject, label, params = wire.sent[0]
+    entry_pf = int(subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + entry_pf, 1, params["QTY"])                        # the entry filled in full
+    time.sleep(0.3)
+
+    stopped = []
+    stopper = threading.Thread(target=lambda: stopped.append(ns["meanrevert_stop"]()), daemon=True)   # stop() blocks while it closes out
+    stopper.start()
+    assert wait_for(lambda: sum(1 for _, lab, _ in wire.sent if lab == "subscribe") == 2, 8.0)        # the exit it fired
+    ex_subject, _, ex_params = [t for t in wire.sent if t[1] == "subscribe"][1]
+    fills(fake_dh, USER_ID * PF_PER_USER + int(ex_subject.rsplit(".", 1)[1]), 2, ex_params["QTY"])    # the exit fills, so the position is really closed
+    stopper.join(20.0)
+    assert not stopper.is_alive()
+    exit_subs = [s for s, lab, _ in wire.sent if lab == "subscribe"]
+    unsubbed = {int(s.rsplit(".", 1)[1]) for s, lab, _ in wire.sent if lab == "unsubscribe"}
+    assert len(exit_subs) == 2                                                                # the entry, and the limit-order exit the stop fired
+    assert "squareup" not in [lab for _, lab, _ in wire.sent]
+    assert entry_pf in unsubbed, f"the entry portfolio was left subscribed: {sorted(unsubbed)}"
+    exit_pf = int(exit_subs[1].rsplit(".", 1)[1])
+    assert exit_pf in unsubbed, f"the exit portfolio was left subscribed: {sorted(unsubbed)}"
     svc.on_stop()

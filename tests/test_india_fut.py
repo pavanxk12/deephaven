@@ -273,8 +273,11 @@ def test_all_four_scripts_release_a_closed_portfolio_and_have_the_limit(text):
     import re as _re
     assert _re.search(r"^    MAX_PORTFOLIOS = \d+", text, _re.M) and _re.search(r"^    UNSUB_AFTER_S = \d+", text, _re.M)             # whatever numbers the owner has typed
     # 08 and 14 schedule release_exit() instead, which checks the fills before it lets the portfolio go, so the
-    # timer's first argument is written differently there; both forms arm a timer on UNSUB_AFTER_S.
-    assert "threading.Timer(UNSUB_AFTER_S, release" in text or "release_exit, (pf, token, qty, 1)" in text
+    # timer's first argument is written differently there; and they now arm it through their own later(), which
+    # cancels on stop and refuses to act once the paste is no longer the live one. All three forms wait UNSUB_AFTER_S.
+    assert ("threading.Timer(UNSUB_AFTER_S, release" in text
+            or "release_exit, (pf, token, qty, 1)" in text
+            or "later(release_exit, pf, token, qty, 1)" in text)
     assert 'live.add(a["pf"])' in text or "live.add(pf)" in text          # the rewritten scripts unpack the portfolio first
     for needle in ("def release(pf, token):", "if len(live) >= MAX_PORTFOLIOS"):
         assert needle in text, needle

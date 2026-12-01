@@ -482,3 +482,77 @@ def test_the_contract_picker_reads_each_day_file_once_and_remembers_every_stock_
             src.contract_of(day, ("fut", n))                                              # asked again: nothing is read, nothing was forgotten
     assert len(reads) == before and len(src._fut_names) >= 120 * len(DAYS)
     assert src.contract_of(DAYS[0], ("fut", "NIFTY")) == ("exact", "NIFTY 27MAR26 FUT")   # and the answer is still the nearest unexpired future
+
+
+# ---- level "intradte": one day per expiry cycle, the one whose days to expiry is nearest today's ----------------------------------------
+# A straddle's V, and an IV, are priced off TIME TO EXPIRY, so the previous n CALENDAR days are n different DTEs and not one distribution.
+# These weekly cycles (expiry every Tuesday) have five trading days each, so every DTE from 6 to 0 is present and the choice is visible.
+WEEKLY = {"2026-03-03": ["2026-02-25", "2026-02-26", "2026-02-27", "2026-03-02", "2026-03-03"],      # expiry -> its trading days, DTE 6, 5, 4, 1, 0
+          "2026-03-10": ["2026-03-04", "2026-03-05", "2026-03-06", "2026-03-09", "2026-03-10"],
+          "2026-03-17": ["2026-03-11", "2026-03-12", "2026-03-13", "2026-03-16", "2026-03-17"],
+          "2026-03-24": ["2026-03-18", "2026-03-19"]}                                                 # today's own cycle, so far
+DTE_TODAY = "2026-03-19"                                                                              # a Thursday: 5 days to the 24 March expiry
+IV_OF = {d: float(i + 1) for i, d in enumerate(sum(WEEKLY.values(), []))}                             # a different IV each day, so hist says which days were used
+
+
+@pytest.fixture
+def weekly(tmp_path):
+    """Four weekly expiry cycles of NIFTY: every day's candles name the contract that is the nearest on it (and the next one), which is
+    what says which cycle that day belongs to; every day's straddle file has its own IV."""
+    expiries = sorted(WEEKLY)
+    for k, exp in enumerate(expiries):
+        nxt = expiries[k + 1] if k + 1 < len(expiries) else "2026-03-31"
+        for day in WEEKLY[exp]:
+            names = [f"NIFTY {date.fromisoformat(e).strftime('%d%b%y').upper()} FUT" for e in (exp, nxt)]
+            write_candles(tmp_path, day, [(names[0], 0, 25000, 1), (names[0], 10, 25100, 1), (names[1], 0, 26000, 1), (names[1], 10, 26100, 1)])
+            write_straddle(tmp_path, day, [("NIFTY", exp, "09:25:02", IV_OF[day])])
+    return tmp_path
+
+
+def dte_service(folder, n_days=None):
+    return AbsoluteService(Clock(IST, NSE_SESSION), ParquetSource(Store(str(folder))), now=lambda: epoch(DTE_TODAY, 11), **(n_days or {}))
+
+
+def test_intradte_takes_the_day_of_each_earlier_cycle_whose_days_to_expiry_is_todays(weekly):
+    s = dte_service(weekly)
+    r = s.absolute("iv", "intradte", "NIFTY", 3, now=99.0)
+    assert r.dates == ["2026-02-26", "2026-03-05", "2026-03-12"]                 # the Thursday of each earlier week: 5 days to expiry, as today is
+    assert list(r[0]) == [IV_OF["2026-02-26"], IV_OF["2026-03-05"], IV_OF["2026-03-12"]]
+    assert r[1] == 3 and r.n_valid == 3 and r.pctile == 100.0                    # 99 is above all three
+    plain = s.absolute("iv", "intraday", "NIFTY", 3, now=99.0)
+    assert plain.dates == ["2026-03-16", "2026-03-17", "2026-03-18"]             # what it used to compare with: DTE 1, 0 and 6, three different ones
+
+
+def test_intradte_leaves_out_the_days_of_todays_own_cycle_and_pads_the_cycles_it_cannot_reach(weekly):
+    s = dte_service(weekly)
+    assert "2026-03-18" not in (s.absolute("iv", "intradte", "NIFTY", 3).dates or [])      # yesterday is this cycle's, not an earlier one
+    r = s.absolute("iv", "intradte", "NIFTY", 5, now=99.0)
+    assert r.dates == [None, None, "2026-02-26", "2026-03-05", "2026-03-12"]              # only three earlier cycles are saved
+    assert math.isnan(r[0][0]) and r.n_valid == 3
+    assert s.absolute("iv", "intradte", "NIFTY", 1, now=99.0).dates == ["2026-03-12"]      # the latest cycle alone
+
+
+def test_intradte_falls_back_to_the_nearest_day_of_a_cycle_that_has_no_day_at_todays_dte(weekly, tmp_path):
+    import os
+    os.remove(weekly / "straddle_2026-03-12.parquet")                            # that cycle's Thursday has no straddle file ...
+    os.remove(weekly / "candles_2026-03-12.parquet")
+    s = dte_service(weekly)
+    assert s.absolute("iv", "intradte", "NIFTY", 3, now=99.0).dates == ["2026-02-26", "2026-03-05", "2026-03-13"]   # ... so its Friday (DTE 4) stands in
+
+
+def test_intradte_reads_a_day_as_a_plain_day_so_an_open_is_that_days_own(weekly):
+    s = dte_service(weekly)
+    r = s.absolute("iv", "intradte", "NIFTY", 3, ref="open", now=0.0)            # one IV a day: the change from its own open is 0 on every one of them
+    assert r.dates == ["2026-02-26", "2026-03-05", "2026-03-12"] and list(r[0]) == [0.0, 0.0, 0.0]
+
+
+def test_intradte_warms_the_cycle_days_and_nothing_else(weekly):
+    s = dte_service(weekly)
+    assert s.warm("iv", "intradte", ["NIFTY"], 3) == 1
+    assert sorted({d for (_, _, d) in s.cache._d}) == ["2026-02-26", "2026-03-05", "2026-03-12"]     # the three cycle days, not the last three days
+
+
+def test_intradte_is_refused_by_relative_which_reads_no_earlier_day(weekly):
+    s = dte_service(weekly)
+    with pytest.raises(ValueError, match="intradte"):
+        s.relative("iv", "intradte", "NIFTY", ["NIFTY", "BANKNIFTY"])          # a list of symbols, so no baskets file is needed

@@ -414,6 +414,18 @@ def algo_unpause(strategy: str) -> None:
     _all(strategy, "algo_unpause", "unpause_all")
 
 
+def algo_on_close(strategy: str, callback) -> "Callable[[], None]":
+    """This automation closes its OWN positions: "square up all" (the console or the UI button, algo_exit) and algo_stop then call `callback` and wait for it
+    INSTEAD of sending the engine's squareup to every portfolio. The US scripts register their own exit here, so that an operator's square-up-all closes with
+    the same spread-gated limit order on a new portfolio as a stop-loss or the time exit, for exactly the quantity that filled.
+    The callback must close everything and return when it is done (or has given up), and must not raise. Returns a function that unregisters it."""
+    run = current().get(strategy)
+    if not isinstance(run, _AlgoRun):
+        print(f"algo_on_close: no automation {strategy!r} is running; nothing registered")
+        return lambda: None
+    return run.nats.bridge.on_close(callback)
+
+
 def algo_exit(strategy: str, pause: bool = True) -> None:
     """Square up every portfolio this automation has touched. `pause` (default True, the old behaviour): pause each one first; False skips that step."""
     _all(strategy, "algo_exit", "exit_all", pause)
