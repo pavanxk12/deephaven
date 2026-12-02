@@ -3,7 +3,8 @@
 import types
 
 from algo.automation import algo_start
-from algo.ui.controls import is_sending, master_is_off, set_sending
+from algo.core.pfstate import pf_states
+from algo.ui.controls import exit_all, exit_targets, is_sending, master_is_off, set_sending
 from tests.test_automation import console, on  # noqa: F401  (the fixture)
 
 
@@ -150,3 +151,48 @@ def test_nats_status_says_dry_run(console):
     app, svc, wire = console
     svc.cfg = type(svc.cfg)(**{**svc.cfg.__dict__, "dry_run": True})
     assert nats_status(svc) == ("DRY RUN", True)
+
+
+# ---- Square up all --------------------------------------------------------------------------------------------------------
+# The US scripts unsubscribe each portfolio a minute after its entry, so the old per-portfolio squareup (which acted on the SUBSCRIBED
+# portfolios, and only once they are all paused) has nothing left to click on while the position is still open. Square up all
+# goes to the automation instead, and must therefore ignore both of those conditions.
+
+
+def test_exit_all_on_a_strategy_window_closes_only_that_strategy(console):
+    app, svc, wire = console
+    algo_start(3, "a")
+    algo_start(4, "b")
+    got = []
+    assert exit_all(app, ["a", "b"], "a", got.append) == ""
+    assert [n for n, _ in got[0]] == ["a"]                                                                  # b is not touched
+
+
+def test_exit_all_on_the_all_strategies_console_closes_every_running_automation(console):
+    app, svc, wire = console
+    algo_start(3, "a")
+    algo_start(4, "b")
+    got = []
+    assert exit_all(app, ["a", "b"], None, got.append) == ""
+    assert [n for n, _ in got[0]] == ["a", "b"]
+
+
+def test_exit_all_needs_no_subscribed_portfolio_and_no_pause(console):
+    """The whole point: nothing is subscribed (every portfolio was unsubscribed after its entry) and nothing is paused,
+    and the button still works -- the open POSITION is what it is for."""
+    app, svc, wire = console
+    algo_start(3, "a")
+    assert not list(pf_states(app.shared).items())                                         # no portfolio state at all
+    got = []
+    assert exit_all(app, ["a"], "a", got.append) == "" and [n for n, _ in got[0]] == ["a"]
+
+
+def test_exit_all_lists_only_automations_that_are_running(console):
+    app, svc, wire = console
+    algo_start(3, "a")
+    app.plugins["notanalgo"] = types.SimpleNamespace()                                     # in the registry, but cannot be told to exit
+    assert [n for n, _ in exit_targets(app, ["a", "notanalgo"], None)] == ["a"]
+    got = []
+    assert "not running (algo_start)" in exit_all(app, ["a"], "nobody", got.append)
+    assert got == []                                                                       # nothing was handed over
+    assert "no automation is running" in exit_all(app, ["notanalgo"], None, got.append)

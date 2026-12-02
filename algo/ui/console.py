@@ -22,6 +22,7 @@ Needs in the session: strategy_events, orders_trade, orders_ack and the live fee
 from __future__ import annotations
 
 import base64
+import threading
 import mimetypes
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -36,7 +37,7 @@ from algo.core.plugin import Plugin
 from algo.strategy.guard import guard_of
 from algo.ui import tables as q
 from algo.ui.redraw import Redraw
-from algo.ui.controls import is_sending, master_is_off, nats_status, set_sending
+from algo.ui.controls import exit_all, is_sending, master_is_off, nats_status, set_sending
 from algo.ui.filters import LAKH, PF_PER_USER, Filters, in_lakh, limit_text, limit_value, Strategies, as_int, number_of, plain, row_value, safe_strategy, strategy_cond, time_conds
 
 GREEN, RED, BLUE, ORANGE, AMBER, PURPLE, GREY, INK = (
@@ -544,7 +545,7 @@ def fast_positions(net_tbl, ctx: Ctx):
 
 @ui.component
 def control_panel(ctx: Ctx):
-    confirm, set_confirm = ui.use_state(False)          # square off needs a second click
+    confirm, set_confirm = ui.use_state(False)          # square up all needs a second click
     warn, set_warn = ui.use_state("")
     redraw = use_redraw(ctx)
     if ctx.limits is not None:                           # a limit breach switches the strategy off: redraw so the button follows
@@ -554,7 +555,7 @@ def control_panel(ctx: Ctx):
     sending = is_sending(svc, ctx.strategy)                # a strategy window: that strategy's own switch (and the master); the other window: the master
     live = [(u, pf, st) for u, pf, st in ctx.states.items() if st.subscribed and mine(ctx, u, pf)]    # this strategy's portfolios that are subscribed now
     n_paused, n_all = sum(1 for _, _, st in live if st.paused), len(live)
-    all_paused = n_all > 0 and n_paused == n_all        # same rule as per position: Square off only when paused
+    all_paused = n_all > 0 and n_paused == n_all        # the Pause all button shows Resume all once they all are
 
     def handle_switch(on):
         set_warn(set_sending(ctx.app, svc, ctx.strategy, on))
@@ -566,14 +567,23 @@ def control_panel(ctx: Ctx):
             send(ctx, (svc.unpause if all_paused else svc.pause)(pf, user=u), f"{'resume' if all_paused else 'pause'} PF {pf}", set_warn)
         redraw()
 
-    def handle_square_off():
+    def handle_square_up_all():
+        """Square up all: tell the AUTOMATION to close what it holds, instead of sending the engine's squareup to each portfolio from here.
+        A script that registered algo_on_close (every US script) then closes with its own limit order on a new portfolio. No pause is sent and
+        nothing has to be subscribed -- the US scripts unsubscribe a minute after each entry, so there is usually nothing subscribed left to
+        click on while the position is still open. See algo.ui.controls.exit_all."""
         set_confirm(False)
-        now = [(u, pf, st) for u, pf, st in ctx.states.items() if st.subscribed and mine(ctx, u, pf)]   # checked again at click time
-        if not now or any(not st.paused for _, _, st in now):
-            set_warn("square off all refused: press Pause all first")
-        else:
-            for u, pf, _ in now:
-                send(ctx, svc.squareup(pf, user=u), f"square up PF {pf}", set_warn)
+
+        def spawn(targets):
+            def work():
+                for name, run in targets:
+                    try:
+                        run.nats.bridge.exit_all(False)            # exactly what algo_exit(name, pause=False) does
+                    except Exception as e:
+                        print(f"console: square up all: {name}: {e}")
+            threading.Thread(target=work, name="console_square_up_all", daemon=True).start()
+
+        set_warn(exit_all(ctx.app, ctx.strategies.names(), ctx.strategy, spawn))
         redraw()
 
     def pbtn(label, color, on_press, outline=False, disabled=False):
@@ -583,10 +593,10 @@ def control_panel(ctx: Ctx):
                                        "border": f"1px solid {color}", "fontWeight": "bold",
                                        "opacity": "0.35" if disabled else "1"})
 
-    square = (
-        ui.flex(pbtn("Confirm square off", RED, handle_square_off),
+    square = (                                          # no all_paused gate and no subscribed portfolio needed: see controls.exit_all
+        ui.flex(pbtn("Confirm square up all", RED, handle_square_up_all),
                 pbtn("Cancel", GREY, lambda: set_confirm(False), outline=True), gap="size-100", wrap=True)
-        if confirm and all_paused else pbtn("Square off all", RED, lambda: set_confirm(True), disabled=not all_paused)
+        if confirm else pbtn("Square up all", RED, lambda: set_confirm(True))
     )
     status_color = GREEN if sending else RED
     nats_label, nats_ok = nats_status(svc)
@@ -610,7 +620,10 @@ def control_panel(ctx: Ctx):
             ),
             ui.flex(pbtn("Resume all" if all_paused else "Pause all", GREEN if all_paused else AMBER, handle_pause_all),
                     square, gap="size-100", wrap=True),
-            ui.html.div(f"{n_paused}/{n_all} portfolios paused  (Square off needs all paused)",
+            ui.html.div(f"{n_paused}/{n_all} portfolios paused",
+                        style={"color": GREY, "fontSize": "11px"}),
+            ui.html.div("Square up all: the strategy closes its own open positions (a limit order where the script works that way), "
+                        "with no pause and even when it has unsubscribed its portfolios",
                         style={"color": GREY, "fontSize": "11px"}),
             *([ui.html.div("the master switch is OFF: nothing is sent for anyone", style={"color": AMBER, "fontSize": "11px", "fontWeight": "600"})]
               if ctx.strategy and master_is_off(svc) else []),

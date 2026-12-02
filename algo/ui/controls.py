@@ -37,6 +37,39 @@ def nats_status(svc) -> tuple[str, bool]:
     return NATS_LABEL.get(state, state.upper()), state in NATS_OK
 
 
+def exit_targets(app, strategies: "list[str]", strategy: "str | None") -> list:
+    """(name, automation) for everything a Square up all click must close: just this strategy on its own window, every running one on the
+    all-strategies console. Only automations algo_start made are listed -- a name the registry remembers whose automation is not running now
+    cannot be told to close anything."""
+    names = [strategy] if strategy else list(strategies)
+    return [(n, own_switch(app, n)) for n in names if own_switch(app, n) is not None]
+
+
+def exit_all(app, strategies: "list[str]", strategy: "str | None", spawn) -> str:
+    """Square up what the automation holds, by telling the AUTOMATION to do it rather than sending the engine's squareup to each portfolio
+    from here. It reaches the strategy's own on_close hook, so a script that closes with a LIMIT order on a new portfolio (every US script)
+    keeps doing exactly that; a script with no hook falls back to the squareup the bridge has always sent.
+
+    Two things it deliberately does not do, both of which the old per-portfolio button did:
+
+      * it does not pause first. The LimitOrder plugin's un-pause is a no-op ("staying paused until params are sent again"), so a paused
+        portfolio could never be re-priced, and re-pricing is how these scripts fill an exit.
+      * it does not need a SUBSCRIBED portfolio. The US scripts unsubscribe each portfolio a minute after its entry, so by the time an
+        operator wants out there is usually nothing subscribed left to act on while the POSITION is still wide open. That is the point.
+
+    The hook runs in the caller's thread and a close-out waits for its fills (up to the script's CLOSE_WAIT_S), so `spawn` is handed the work
+    to run OFF the UI thread -- it is given [(name, automation)] and calls `automation.nats.bridge.exit_all(False)` on each.
+    Returns "" when the work was handed over, else why it was not."""
+    if not strategies and strategy is None:
+        return "no strategy has portfolios yet"
+    targets = exit_targets(app, strategies, strategy)
+    if not targets:
+        return (f"{strategy!r} is not running (algo_start)" if strategy
+                else "no automation is running (algo_start): nothing can be told to close its positions")
+    spawn(targets)
+    return ""
+
+
 def set_sending(app, svc, strategy: "str | None", on: bool) -> str:
     """Do what the button says. Returns "" when it worked, else the reason it did not (to show under the button)."""
     if svc.state == "service_down":
