@@ -8,6 +8,7 @@
 Every component is a `Plugin` with start() / stop(); `app.run` replaces a running plugin of the same name.
 Pure logic (aggregation, straddle maths) is separate from the Deephaven wiring and unit tested.
 """
+from algo._build import BUILT, COMMIT, MARKET, VERSION
 from algo.api import install
 from algo.core.app import App, MissingDependency, connect, current, reload
 from algo.core.config import MARKETS, NSE, US, Market, Paths
@@ -21,6 +22,13 @@ from algo.strategy.book import Book
 from algo.strategy.registry import Claim, PortfolioRegistry, Registry
 from algo.strategy.bridge import Bridge
 from algo.strategy.config import BridgeConfig
+
+def build_info() -> str:
+    """Which wheel this is, in one line. The first question to ask of a box that is not behaving."""
+    where = f" from {COMMIT}" if COMMIT else ""
+    when = f", built {BUILT}" if BUILT else ""
+    return f"algo {VERSION} ({'market-neutral build' if MARKET == 'any' else MARKET}{where}{when})"
+
 
 def __getattr__(name):                      # the console needs deephaven.ui, so it is imported on first use
     if name in ("Console", "ConsoleConfig"):

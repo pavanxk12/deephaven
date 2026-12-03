@@ -2,9 +2,9 @@
 """The ON / OFF button: the all-strategies console flips the master switch, a strategy's own window flips only that strategy (algo/ui/controls.py)."""
 import types
 
-from algo.automation import algo_start
+from algo.automation import algo_on_close, algo_start
 from algo.core.pfstate import pf_states
-from algo.ui.controls import exit_all, exit_targets, is_sending, master_is_off, set_sending
+from algo.ui.controls import exit_all, exit_targets, is_sending, master_is_off, set_sending, square_up_mode
 from tests.test_automation import console, on  # noqa: F401  (the fixture)
 
 
@@ -196,3 +196,40 @@ def test_exit_all_lists_only_automations_that_are_running(console):
     assert "not running (algo_start)" in exit_all(app, ["a"], "nobody", got.append)
     assert got == []                                                                       # nothing was handed over
     assert "no automation is running" in exit_all(app, ["notanalgo"], None, got.append)
+
+
+# ---- which square-up the window shows ---------------------------------------------------------------------------------
+# One build runs both markets, so the console cannot assume either. It asks what is actually running: a strategy that
+# closes its own positions (algo_on_close -- every US script) is told to do it; one that does not keeps the button the
+# console has always had, pause-first interlock and all. That is what leaves an India console untouched.
+
+
+def test_a_strategy_that_does_not_close_itself_keeps_the_old_square_off(console):
+    app, svc, wire = console
+    algo_start(3, "a")
+    assert square_up_mode(app, ["a"], "a") == "engine"
+    assert square_up_mode(app, ["a"], None) == "engine"
+
+
+def test_a_strategy_that_closes_itself_gets_the_square_up_all_button(console):
+    app, svc, wire = console
+    algo_start(3, "a")
+    algo_on_close("a", lambda: None)
+    assert square_up_mode(app, ["a"], "a") == "strategy"
+
+
+def test_the_all_strategies_window_follows_whichever_strategy_closes_itself(console):
+    """A box running one of each: the combined console offers the strategy close, because the engine squareup would
+    bypass the spread gate and the exact-quantity logic of the one that has a hook."""
+    app, svc, wire = console
+    algo_start(3, "a")
+    algo_start(4, "b")
+    algo_on_close("b", lambda: None)
+    assert square_up_mode(app, ["a", "b"], "a") == "engine"            # a's own window is unchanged
+    assert square_up_mode(app, ["a", "b"], "b") == "strategy"
+    assert square_up_mode(app, ["a", "b"], None) == "strategy"
+
+
+def test_with_nothing_running_the_window_falls_back_to_the_old_button(console):
+    app, svc, wire = console
+    assert square_up_mode(app, [], None) == "engine"

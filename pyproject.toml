@@ -1,6 +1,6 @@
 [project]
 name = "algo"
-version = "0.1.0"
+dynamic = ["version"]      # algo/_build.py: tools/build_wheels.py sets 0.1.0+us / 0.1.0+india
 description = "Deephaven trading stack: master, candles, straddle, absolute() and relative() comparisons over saved history, the NATS service, the book (portfolio numbers), end of day, console."
 requires-python = ">=3.10"
 dependencies = ["pandas", "numpy"]
@@ -10,6 +10,9 @@ runtime = ["nats-py"]      # installed in the Deephaven image; needed only by th
 postgres = ["pg8000"]      # reads the contract master from Postgres (master_build(source="postgres")); installed in the Deephaven image
 history = ["pyarrow"]      # reads the saved days for absolute() / relative(); always present next to Deephaven, so only needed on a PC without it
 dev = ["pytest"]
+
+[tool.setuptools.dynamic]
+version = {attr = "algo._build.VERSION"}
 
 [tool.setuptools.packages.find]
 include = ["algo*"]

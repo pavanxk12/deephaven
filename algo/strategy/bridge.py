@@ -183,6 +183,13 @@ class Bridge(Plugin):
         self._close_cbs.append(callback)
         return lambda: self._close_cbs.remove(callback) if callback in self._close_cbs else None
 
+    @property
+    def closes_itself(self) -> bool:
+        """Has this strategy registered on_close()? The console asks before it decides what its square-up button
+        even IS: a script that closes its own positions is told to do so, one that does not gets the engine's
+        squareup, pause-first interlock and all, exactly as it always did."""
+        return bool(self._close_cbs)
+
     def _closed_by_strategy(self, what: str) -> bool:
         """True when this strategy closes its own positions and has now been asked to: the callbacks are run HERE, in the caller's thread, so that whatever follows
         (an unsubscribe) only happens once they are done. False when no callback is registered and the caller should square up as before."""

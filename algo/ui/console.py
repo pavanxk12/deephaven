@@ -37,7 +37,7 @@ from algo.core.plugin import Plugin
 from algo.strategy.guard import guard_of
 from algo.ui import tables as q
 from algo.ui.redraw import Redraw
-from algo.ui.controls import exit_all, is_sending, master_is_off, nats_status, set_sending
+from algo.ui.controls import exit_all, is_sending, master_is_off, nats_status, set_sending, square_up_mode
 from algo.ui.filters import LAKH, PF_PER_USER, Filters, in_lakh, limit_text, limit_value, Strategies, as_int, number_of, plain, row_value, safe_strategy, strategy_cond, time_conds
 
 GREEN, RED, BLUE, ORANGE, AMBER, PURPLE, GREY, INK = (
@@ -567,6 +567,18 @@ def control_panel(ctx: Ctx):
             send(ctx, (svc.unpause if all_paused else svc.pause)(pf, user=u), f"{'resume' if all_paused else 'pause'} PF {pf}", set_warn)
         redraw()
 
+    def handle_square_off():
+        """The button as it has always been, for a strategy that does NOT close its own positions: everything must be paused first, and the
+        engine's squareup goes to each SUBSCRIBED portfolio from here. India works this way."""
+        set_confirm(False)
+        now = [(u, pf, st) for u, pf, st in ctx.states.items() if st.subscribed and mine(ctx, u, pf)]   # checked again at click time
+        if not now or any(not st.paused for _, _, st in now):
+            set_warn("square off all refused: press Pause all first")
+        else:
+            for u, pf, _ in now:
+                send(ctx, svc.squareup(pf, user=u), f"square up PF {pf}", set_warn)
+        redraw()
+
     def handle_square_up_all():
         """Square up all: tell the AUTOMATION to close what it holds, instead of sending the engine's squareup to each portfolio from here.
         A script that registered algo_on_close (every US script) then closes with its own limit order on a new portfolio. No pause is sent and
@@ -593,10 +605,17 @@ def control_panel(ctx: Ctx):
                                        "border": f"1px solid {color}", "fontWeight": "bold",
                                        "opacity": "0.35" if disabled else "1"})
 
-    square = (                                          # no all_paused gate and no subscribed portfolio needed: see controls.exit_all
-        ui.flex(pbtn("Confirm square up all", RED, handle_square_up_all),
-                pbtn("Cancel", GREY, lambda: set_confirm(False), outline=True), gap="size-100", wrap=True)
-        if confirm else pbtn("Square up all", RED, lambda: set_confirm(True))
+    # Which square-up this window gets is decided by what is running, not by the market: a strategy that closes its own positions is told
+    # to do it (no pause, nothing need be subscribed), one that does not gets the engine's squareup exactly as the console always sent it.
+    own = square_up_mode(ctx.app, ctx.strategies.names(), ctx.strategy) == "strategy"
+    square = (
+        (ui.flex(pbtn("Confirm square up all", RED, handle_square_up_all),
+                 pbtn("Cancel", GREY, lambda: set_confirm(False), outline=True), gap="size-100", wrap=True)
+         if confirm else pbtn("Square up all", RED, lambda: set_confirm(True)))
+        if own else
+        (ui.flex(pbtn("Confirm square off", RED, handle_square_off),
+                 pbtn("Cancel", GREY, lambda: set_confirm(False), outline=True), gap="size-100", wrap=True)
+         if confirm and all_paused else pbtn("Square off all", RED, lambda: set_confirm(True), disabled=not all_paused))
     )
     status_color = GREEN if sending else RED
     nats_label, nats_ok = nats_status(svc)
@@ -620,11 +639,11 @@ def control_panel(ctx: Ctx):
             ),
             ui.flex(pbtn("Resume all" if all_paused else "Pause all", GREEN if all_paused else AMBER, handle_pause_all),
                     square, gap="size-100", wrap=True),
-            ui.html.div(f"{n_paused}/{n_all} portfolios paused",
+            ui.html.div(f"{n_paused}/{n_all} portfolios paused" + ("" if own else "  (Square off needs all paused)"),
                         style={"color": GREY, "fontSize": "11px"}),
-            ui.html.div("Square up all: the strategy closes its own open positions (a limit order where the script works that way), "
-                        "with no pause and even when it has unsubscribed its portfolios",
-                        style={"color": GREY, "fontSize": "11px"}),
+            *([ui.html.div("Square up all: the strategy closes its own open positions (a limit order where the script works that way), "
+                           "with no pause and even when it has unsubscribed its portfolios",
+                           style={"color": GREY, "fontSize": "11px"})] if own else []),
             *([ui.html.div("the master switch is OFF: nothing is sent for anyone", style={"color": AMBER, "fontSize": "11px", "fontWeight": "600"})]
               if ctx.strategy and master_is_off(svc) else []),
             *([ui.html.div(warn, style={"color": RED, "fontSize": "12px", "fontWeight": "600"})] if warn else []),

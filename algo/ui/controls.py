@@ -45,6 +45,28 @@ def exit_targets(app, strategies: "list[str]", strategy: "str | None") -> list:
     return [(n, own_switch(app, n)) for n in names if own_switch(app, n) is not None]
 
 
+def closes_itself(run) -> bool:
+    """Does this automation close its own positions (it registered algo_on_close)? Every US script does; no India
+    script does."""
+    bridge = getattr(getattr(run, "nats", None), "bridge", None)
+    return bool(getattr(bridge, "closes_itself", False))
+
+
+def square_up_mode(app, strategies: "list[str]", strategy: "str | None") -> str:
+    """Which square-up button this window should show.
+
+        "strategy"  something here closes its own positions -> one button, no pause, no need for a subscribed
+                    portfolio: the automation is told to close and does it its own way (a limit order on a new
+                    portfolio for the US scripts, with their spread gate and chase).
+        "engine"    nothing here does -> the button the console has always had: pause everything first, then send
+                    the engine's squareup to each SUBSCRIBED portfolio.
+
+    Deciding on behaviour rather than on the market is what keeps an India console exactly as it was while the US
+    one gets the button it needs, out of one build -- and an India script that adopts the limit-order model later
+    picks up the new button by registering the hook, with nothing here to change."""
+    return "strategy" if any(closes_itself(run) for _, run in exit_targets(app, strategies, strategy)) else "engine"
+
+
 def exit_all(app, strategies: "list[str]", strategy: "str | None", spawn) -> str:
     """Square up what the automation holds, by telling the AUTOMATION to do it rather than sending the engine's squareup to each portfolio
     from here. It reaches the strategy's own on_close hook, so a script that closes with a LIMIT order on a new portfolio (every US script)
