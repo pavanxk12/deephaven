@@ -1,60 +1,61 @@
-# INDIA MULTI-UNDERLYING "OVERSOLD BOUNCE" CALL DEBIT SPREAD + CrossOrder: a plain script (functions, no class). Paste in the India server's
-# terminal after the services are up (init.py) AND the straddle is running with the OPTIONS in the candles (straddle_start()).
+# INDIA "OVERSOLD BOUNCE" BULL CALL SPREAD + CrossOrder: a plain script (functions, no class). Paste in the India server's
+# terminal after the services are up (init.py). It needs the straddle running WITH ITS VT COLUMNS -- straddle_start(0, vt=True),
+# which the script sends itself if nothing is running -- and vt_refresh() to have built the variance clock before the open.
 #
-#   The idea          every filter below is a sign of an underlying having just been sold off hard; the bet is a BOUNCE, taken with a CALL
-#                     debit spread (defined risk, the most it can lose is the net premium paid): BUY OTM1_STEPS out-of-the-money CE, SELL
-#                     OTM3_STEPS out-of-the-money CE, same expiry, same lot count.
-#   The universe      UNDERLYINGS names each one to trade (its own nearest FUTURE for the window check's "synthetic", its own nearest
-#                     OPTION expiry for the two CE legs and for the straddle V), with its own QTY (lots) and OTM1_STEPS / OTM3_STEPS.
-#   The signal        on EVERY new straddle_series point (about once a minute) of an underlying with no open position, in the WINDOW
-#                     (09:20 to 15:00 India time, checked every minute, not just on a bar close), ALL of these together:
-#                       1. the straddle's Synthetic (the put-call-parity future) % change from today's open is a NEW running low of the
-#                          session (<= every earlier value today) AND is negative.
-#                       2. against the same minute of its previous ABS_DAYS (22) trading days, that same underlying's price % change from
-#                          the open (absolute() has no series for the straddle's own Synthetic column, so its FUTURE's own price is used
-#                          as the stand-in: the two track each other closely) ranks at or below the 50th percentile (Q1/Q2: a weak day).
-#                       3. the straddle's V (the straddle cost) % change from today's open is negative.
-#                       4. V's % change from the open ranks at or below the 50th percentile against the same minute of its previous V_CYCLES
-#                          EXPIRY CYCLES -- one day per cycle, the day of each whose DAYS TO EXPIRY is nearest today's (V_LEVEL="intradte").
-#                          V is the cost of a straddle, so it is priced off time to expiry: the previous 22 CALENDAR days are 22 different
-#                          DTEs and not one distribution, which is why this filter alone does not use LEVEL/ABS_DAYS. Filter 2 is a plain
-#                          price and keeps the calendar days.
-#                       5. V sits in the LOWER quarter of its own range SO FAR TODAY ((V - today's low) / (today's high - today's low) <= 0.25).
-#                     Everything (1), (3) and (5) is tracked live in the script from the straddle_series table itself; (2) and (4) are
-#                     absolute() reads against the saved straddle_<day>.parquet / candles_<day>.parquet files.
-#   The exit          the SPREAD's own combined P&L, as a % of its net entry debit (long leg price - short leg price), checked on every
-#                     price TICK of EITHER leg from the live feed (fo_market_data; the entry fill price itself also comes from there, not
-#                     from candles -- the CE legs' prices are fo_market_data only, start to finish): -STOP_PCT against it, or TRAIL_TRIGGER_PCT /
-#                     PROFIT_LOCK_PCT / TRAIL_STEP_PCT once it has moved far enough in its favour (the same trailing rule as 11/13/14). No fixed
-#                     TARGET_PCT by default (TRAIL alone). Then `squareup` on BOTH legs' portfolios, each unsubscribed UNSUB_AFTER_S seconds later.
-#   Re-entry          an underlying with NO open position may be entered; one WITH an open position never gets a second one (no separate
-#                     portfolio juggling for two spreads on the same name at once). Once that position exits it is free to be entered again
-#                     at the next signal (unlike 11/13's ONE_ENTRY_PER_STOCK, there is no permanent per-day ban here).
-#   The time exit     EXIT_AT (15:10 India time): the automation is stopped the way algo_stop does it (pause, square up, a minute later
-#                     unsubscribe every portfolio, then the script stops). No entry is made after it.
-#   The order         TWO NEW portfolios per trade (one per leg), each ONE `subscribe` with the CrossOrder fields, as for 11/13:
-#                     {"strategyname": "CrossOrder", "TOKEN": <the CE>, "SIDE": 1|2, "QTY": n lots, "SERVERCODE": 15046, "ACCOUNT": "PRO", "ALGOID": "1"}
-#   Needs             the master, the candles for the FUTURES (candles_start() -- the CE legs' own prices come from fo_market_data, not
-#                     candles, so the options do not need to be in the candles for this script), and the straddle running (straddle_start();
-#                     the script starts it itself if it is not already running) with straddle_<day>.parquet files saved for the history
-#                     (absolute_warm() preloads what it can): ABS_DAYS days back for filter 2, and far enough for V_CYCLES expiry cycles
-#                     for filter 4 -- about V_CYCLES weeks for a weekly expiry, V_CYCLES MONTHS for a monthly one. A cycle with no saved
-#                     day is a NaN that filter 4 counts as missing, and absolute()'s min_valid (half of n by default) then refuses the
-#                     trade rather than ranking against two days: with monthly underlyings, keep V_CYCLES to what is really saved.
+#   The idea          an underlying that has been sold off, with its straddle cheap and NOT being bid: buy the bounce with a BULL
+#                     CALL SPREAD (defined risk -- the most it can lose is the net premium paid). Long CE one strike above the
+#                     strike nearest the Synthetic, short CE three strikes above, same expiry, same lot count.
+#   Where it reads    EVERY live filter is a column of `straddle_series` itself -- Synthetic, V and VT -- and the one historical
+#                     filter ranks V against the SAVED straddle_<day>.parquet files. The candles are not read for the signal at
+#                     all, and nor are they for the strikes: the legs are anchored on the same Synthetic the filters fired on.
+#   The signal        on EVERY new straddle_series point (about once a minute), all three together:
+#                       1. the Synthetic (the put-call-parity future) sits in the bottom SYNTH_RANGE_MAX (25%) of its own range
+#                          so far today: (synth - today's low) / (today's high - today's low) <= 0.25
+#                       2. V (the straddle's cost) sits in the bottom V_RANGE_MAX (25%) of ITS own range so far today
+#                       3. V's % change from today's open ranks at or below PCTILE_MAX (50th percentile) against the same minute
+#                          of the previous V_CYCLES (22) SAME-DTE sessions, and at least V_MIN_SESSIONS (11) of them had a usable
+#                          value. V is priced off time to expiry, so the comparison is one day per expiry cycle -- the day of each
+#                          whose DAYS TO EXPIRY is nearest today's (V_LEVEL="intradte") -- not 22 calendar days.
+#   The gates         every one of these must hold as well:
+#                       * inside the WINDOW, 09:20 to 14:30 India time (checked each minute, not just on a bar close)
+#                       * at most MAX_ENTRIES_PER_DAY (3) entries in a day
+#                       * STOP_DAY_ON_PROFIT: once any trade has closed in profit, the day is over -- nothing more is entered
+#                       * VT is KNOWN and <= VT_MAX (1.00) on the entry bar. VT is V with its time decay removed, so above 1 is
+#                         vol being BID -- the opposite of the dip this is trying to buy. VT is empty before 09:30, after the
+#                         expiry-day cut-off, and whenever the straddle was started without vt=True: then nothing is entered.
+#                       * the nearest OPTION expiry is not SKIP_DTE (0 or 6) calendar days away: 0 is expiry day itself, where V
+#                         is all bid/ask floor, and 6 is the first day of a fresh weekly cycle
+#                       * ONE position at a time, across every underlying
+#   The exit          TICK-BASED, and the only exit there is: the SPREAD's combined P&L as a % of its net entry debit (long leg
+#                     price - short leg price), recomputed on every price TICK of EITHER leg from the live feed (fo_market_data;
+#                     the entry fill price comes from there too -- the CE legs have no candles). First to fire wins:
+#                       target   +TARGET_PCT (50%)
+#                       stop     -STOP_PCT (20%), watched until the trail arms
+#                       trail    arms once the move has reached TRAIL_TRIGGER_PCT (25%), then closes at peak - TRAIL_DROP_PCT (10%)
+#                     Then `squareup` on BOTH legs' portfolios, each unsubscribed UNSUB_AFTER_S seconds later.
+#   The time exit     EXIT_AT (15:10 India time): the automation is stopped the way algo_stop does it (pause, square up, a minute
+#                     later unsubscribe every portfolio, then the script stops). No entry is made after it.
+#   The order         TWO NEW portfolios per trade (one per leg), each ONE `subscribe` with the CrossOrder fields:
+#                     {"strategyname": "CrossOrder", "TOKEN": <the CE>, "SIDE": 1|2, "QTY": n lots, "SERVERCODE": 26286, ...}
+#   Needs             the master; the candles for the FUTURES (the straddle is built from them); the straddle running with
+#                     vt=True; vt_refresh() run before the open; and saved straddle_<day>.parquet files reaching back far enough
+#                     for V_CYCLES expiry cycles (absolute_warm() preloads them). A cycle with no saved day is a NaN, and fewer
+#                     than V_MIN_SESSIONS usable ones refuses the trade rather than ranking against two days -- with monthly
+#                     underlyings, keep V_CYCLES to what is really saved.
 #
-# EVERYTHING is inside the function run_dipbounce() (not named like the strategy: its console window is published under the strategy name):
-# the terminal has ONE set of names shared by every script you paste. The only names left in the terminal start with dipbounce:
-#   dipbounce_status()   dipbounce_exit_all()   dipbounce_stop()   (stop pauses, squares up and unsubscribes every portfolio, then stops;
-#                                                                     it refuses while sending is OFF)
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it
-# (square it up from the console).
+# EVERYTHING is inside the function run_dipbounce() (not named like the strategy: its console window is published under the
+# strategy name): the terminal has ONE set of names shared by every script you paste. The only names left in the terminal:
+#   dipbounce_status()   dipbounce_exit_all()   dipbounce_stop()   (stop pauses, squares up and unsubscribes every portfolio,
+#                                                                     then stops; it refuses while sending is OFF)
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about
+# it (square it up from the console).
 
 def run_dipbounce():
     import queue
     import threading
     import time
     from contextlib import nullcontext
-    from datetime import datetime, time as dtime
+    from datetime import date, datetime, time as dtime
     from zoneinfo import ZoneInfo
 
     import numpy as np
@@ -141,8 +142,7 @@ def run_dipbounce():
     USER = P["USER"]
     STRATEGY = P["STRATEGY"]
     UNDERLYINGS = P["UNDERLYINGS"]
-    LEVEL = P["LEVEL"]
-    ABS_DAYS = P["ABS_DAYS"]
+    V_MIN_SESSIONS = P["V_MIN_SESSIONS"]
     V_LEVEL = P["V_LEVEL"]
     V_CYCLES = P["V_CYCLES"]
     PCTILE_MAX = P["PCTILE_MAX"]
@@ -151,9 +151,13 @@ def run_dipbounce():
     EXIT_AT = _ptime(P, "EXIT_AT")
     STOP_PCT = P["STOP_PCT"]
     TRAIL_TRIGGER_PCT = P["TRAIL_TRIGGER_PCT"]
-    PROFIT_LOCK_PCT = P["PROFIT_LOCK_PCT"]
-    TRAIL_STEP_PCT = P["TRAIL_STEP_PCT"]
+    TRAIL_DROP_PCT = P["TRAIL_DROP_PCT"]
     TARGET_PCT = P["TARGET_PCT"]
+    SYNTH_RANGE_MAX = P["SYNTH_RANGE_MAX"]
+    MAX_ENTRIES_PER_DAY = P["MAX_ENTRIES_PER_DAY"]
+    STOP_DAY_ON_PROFIT = P["STOP_DAY_ON_PROFIT"]
+    VT_MAX = P["VT_MAX"]
+    SKIP_DTE = tuple(P["SKIP_DTE"])
     STRADDLE_N = P["STRADDLE_N"]
     ENGINE = P["ENGINE"]
     MAX_PORTFOLIOS = P["MAX_PORTFOLIOS"]
@@ -165,16 +169,18 @@ def run_dipbounce():
 
     if not TICK_EXITS:
         raise ValueError("TICK_EXITS must be True: the CE legs' prices come from fo_market_data only (not candles), so it is the only way an open position's exit is ever checked")
-    if not (ABS_DAYS == 0 or (isinstance(ABS_DAYS, int) and 1 <= ABS_DAYS <= 400)) or not (0 <= PCTILE_MAX <= 100) or not (0 <= V_RANGE_MAX <= 1):
-        raise ValueError("ABS_DAYS must be 0 or a whole number from 1 to 400, PCTILE_MAX must be 0 to 100, V_RANGE_MAX must be 0 to 1")
+    if not (0 <= PCTILE_MAX <= 100) or not (0 <= V_RANGE_MAX <= 1) or not (0 <= SYNTH_RANGE_MAX <= 1):
+        raise ValueError("PCTILE_MAX must be 0 to 100, and V_RANGE_MAX / SYNTH_RANGE_MAX 0 to 1")
+    if not (isinstance(MAX_ENTRIES_PER_DAY, int) and MAX_ENTRIES_PER_DAY >= 1) or not (isinstance(V_MIN_SESSIONS, int) and 1 <= V_MIN_SESSIONS <= V_CYCLES):
+        raise ValueError("MAX_ENTRIES_PER_DAY must be a whole number from 1, and V_MIN_SESSIONS from 1 to V_CYCLES")
     if V_LEVEL not in ("intraday", "intraweek", "intramonth", "intradte") or not (isinstance(V_CYCLES, int) and 1 <= V_CYCLES <= 400):
         raise ValueError("V_LEVEL must be 'intradte' (one day per expiry cycle, same days to expiry as today -- what V should be ranked against) or one of "
                           "'intraday' / 'intraweek' / 'intramonth', and V_CYCLES a whole number from 1 to 400")
     if not (STOP_PCT > 0 and WINDOW[0] < EXIT_AT and isinstance(MAX_PORTFOLIOS, int) and MAX_PORTFOLIOS >= 0 and (UNSUB_AFTER_S is None or UNSUB_AFTER_S >= 0)
-            and ((TRAIL_TRIGGER_PCT is None) == (PROFIT_LOCK_PCT is None)) and (TRAIL_TRIGGER_PCT is None or TRAIL_TRIGGER_PCT > 0)
-            and (TRAIL_STEP_PCT is None or (TRAIL_TRIGGER_PCT is not None and TRAIL_STEP_PCT > 0))):
-        raise ValueError("STOP_PCT must be above 0, EXIT_AT after the window opens, TRAIL_TRIGGER_PCT and PROFIT_LOCK_PCT must both be None or both set "
-                          "(and TRAIL_TRIGGER_PCT above 0), and TRAIL_STEP_PCT (if set) needs TRAIL_TRIGGER_PCT set too and must be above 0")
+            and ((TRAIL_TRIGGER_PCT is None) == (TRAIL_DROP_PCT is None)) and (TRAIL_TRIGGER_PCT is None or (TRAIL_TRIGGER_PCT > 0 and TRAIL_DROP_PCT > 0))
+            and (TARGET_PCT is None or TARGET_PCT > 0)):
+        raise ValueError("STOP_PCT must be above 0, EXIT_AT after the window opens, TRAIL_TRIGGER_PCT and TRAIL_DROP_PCT must both be None or both set "
+                          "and above 0, and TARGET_PCT (if set) above 0")
     for name, cfg in UNDERLYINGS.items():
         if not (cfg.get("QTY", 0) >= 1 and 1 <= cfg.get("OTM1_STEPS", 0) < cfg.get("OTM3_STEPS", 0)):
             raise ValueError(f"{name!r}: QTY must be at least 1 lot, and 0 < OTM1_STEPS < OTM3_STEPS (how many CE strikes out of the money each leg is)")
@@ -191,10 +197,10 @@ def run_dipbounce():
 
     if current().get("straddle") is None:                          # the Synthetic/V filters come from the straddle series: start it here (it builds the whole day from the candles first)
         try:
-            straddle_start(STRADDLE_N)
-            print(f"{STRATEGY}: the straddle was not running: straddle_start({STRADDLE_N}) sent from here (it needs the candles WITH the options; it is stopped by the end-of-day step)")
+            straddle_start(STRADDLE_N, vt=True)                 # vt=True: the VT gate below reads the straddle series own VT column
+            print(f"{STRATEGY}: the straddle was not running: straddle_start({STRADDLE_N}, vt=True) sent from here (it needs the candles WITH the options; it is stopped by the end-of-day step)")
         except Exception as e:
-            print(f"{STRATEGY}: the straddle could not be started ({e}); nothing can be entered until it runs: straddle_start({STRADDLE_N}), with the options in the candles")
+            print(f"{STRATEGY}: the straddle could not be started ({e}); nothing can be entered until it runs: straddle_start({STRADDLE_N}, vt=True), with the options in the candles")
     else:
         print(f"{STRATEGY}: the straddle is already running, its Synthetic/V are used as they are")
 
@@ -207,7 +213,7 @@ def run_dipbounce():
         return {"key": (name.upper(), exp[0]), "qty": int(UNDERLYINGS[name]["QTY"])}
 
     def pick_legs(name):
-        """OTM1 / OTM3 CE, picked FRESH off the CURRENT future price and CURRENT strike chain: called only when an entry actually fires,
+        """OTM1 / OTM3 CE, picked FRESH off the CURRENT Synthetic and CURRENT strike chain: called only when an entry actually fires,
         never cached from startup, so the strikes match where the underlying really is at that moment, not wherever it was hours earlier
         when the script was pasted. Called from the straddle_series listener thread, so (like the absolute() calls in check_entry) it
         needs the terminal's query context explicitly -- without it, `strikes()`/`last_price()` fail with "no ExecutionContext registered"
@@ -217,9 +223,9 @@ def run_dipbounce():
             if table is None or not len(table):
                 return None
             table = table.sort_values("strike").reset_index(drop=True)
-            price = last_price(name, show=False)
-        if not price:
-            return None
+        price = state[name].get("last_synth")                      # the SYNTHETIC of the bar that fired, not a candle close:
+        if not price:                                              # every filter above is read off the straddle series, so the
+            return None                                            # strikes are anchored on the same number
         atm = int(np.argmin(np.abs(table["strike"].to_numpy(dtype=float) - float(price))))
         cfg = UNDERLYINGS[name]
         i1, i3 = atm + cfg["OTM1_STEPS"], atm + cfg["OTM3_STEPS"]
@@ -248,6 +254,23 @@ def run_dipbounce():
         raise ValueError("no underlying could be set up (see the messages above): nothing to trade")
 
     key_of = {s["key"]: name for name, s in state.items()}
+    day_state = {"day": None, "entries": 0, "won": False}           # the per-day gates: how many entries so far, and whether one has closed green
+    has_vt = [False]                                                # does straddle_series carry the VT column? (straddle_start(vt=True))
+
+    def day_now():
+        """Today's counters, reset on the first look of a new day."""
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        if day_state["day"] != today:
+            day_state.update(day=today, entries=0, won=False)
+        return day_state
+
+    def dte_of(name):
+        """Calendar days to the nearest OPTION expiry -- SKIP_DTE leaves some of them alone."""
+        try:
+            exp = state[name]["key"][1]
+            return (date.fromisoformat(str(exp)[:10]) - datetime.now(ZoneInfo("Asia/Kolkata")).date()).days
+        except Exception:
+            return None
     leg_tokens = {}                                                 # leg token -> underlying name: only the legs of a CURRENTLY open position (filled in by enter()/cleared on exit)
     next_slot = {}                                                  # leg token -> its next free portfolio slot (a token picked again later in the day resumes its own count)
 
@@ -266,14 +289,15 @@ def run_dipbounce():
         return datetime.now(ZoneInfo("Asia/Kolkata")).time() >= EXIT_AT
 
     # ---- the live tracking: Synthetic/V from every new straddle_series point -------------------------------------------------------------
-    def update_tracking(name, synth, v):
+    def update_tracking(name, synth, v, vt=None):
         """One straddle_series point (Synthetic, V) for `name`: update its running-low / open / today's-range trackers. Used both for the
         backfill (today's points published before this script was pasted) and for every new live point; the backfill does not call
         check_entry, so it never fires a stale signal from earlier in the day."""
         st = state[name]
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
         if st["day"] != today:                                 # a new day: the running trackers restart from this first point
-            st.update(day=today, synth_open=None, synth_pct_values=[], v_open=None, v_lo=None, v_hi=None)
+            st.update(day=today, synth_open=None, synth_pct_values=[], v_open=None, v_lo=None, v_hi=None,
+                      synth_lo=None, synth_hi=None, last_synth_range_pos=None, last_vt=None)
         synth, v = float(synth), float(v)
         if not (synth == synth and synth > 0 and v == v):       # NaN or a non-positive Synthetic: cannot use this point
             return
@@ -284,13 +308,19 @@ def run_dipbounce():
         synth_pct = (synth / st["synth_open"] - 1.0) * 100.0
         prev_values = st["synth_pct_values"]
         st["last_synth_pct"] = synth_pct
-        st["new_low"] = bool(prev_values) and synth_pct <= min(prev_values)        # filter 1's "running low": needs at least one earlier point today
-        prev_values.append(synth_pct)
-        del prev_values[:-500]
+        prev_values.append(synth_pct)                              # kept for status() only: the entry now reads the Synthetic's
+        del prev_values[:-500]                                     # position in today's RANGE, not whether it is a new low
+        st["synth_lo"] = synth if st.get("synth_lo") is None else min(st["synth_lo"], synth)
+        st["synth_hi"] = synth if st.get("synth_hi") is None else max(st["synth_hi"], synth)
+        st["last_synth_range_pos"] = (((synth - st["synth_lo"]) / (st["synth_hi"] - st["synth_lo"]))
+                                      if st["synth_hi"] > st["synth_lo"] else None)
         st["v_lo"] = v if st["v_lo"] is None else min(st["v_lo"], v)
         st["v_hi"] = v if st["v_hi"] is None else max(st["v_hi"], v)
         st["last_v_pct"] = (v / st["v_open"] - 1.0) * 100.0
         st["last_range_pos"] = ((v - st["v_lo"]) / (st["v_hi"] - st["v_lo"])) if st["v_hi"] > st["v_lo"] else None
+        vt = None if vt is None or vt != vt else float(vt)         # the straddle series own VT column; NaN = not known yet
+        st["last_vt"] = vt
+        st["last_synth"] = synth
 
     def backfill_straddle():
         """straddle_series' points published today BEFORE this script was pasted (the header requires the straddle to already be running):
@@ -299,9 +329,15 @@ def run_dipbounce():
         table = current().tables.get("straddle_series")
         if table is None:
             return
+        has_vt[0] = "VT" in list(getattr(table, "column_names", []) or [])
+        if not has_vt[0]:
+            print(f"{STRATEGY}: straddle_series has no VT column, so the VT gate can never pass and NOTHING will be "
+                  f"entered. Restart the straddle with straddle_start({STRADDLE_N}, vt=True) -- and vt_refresh() must "
+                  f"have run, or VT is empty even then.")
         from deephaven.pandas import to_pandas
+        cols = ["Time", "Symbol", "Expiry", "Synthetic", "V"] + (["VT"] if has_vt[0] else [])
         with exec_ctx:
-            df = to_pandas(table.view(["Time", "Symbol", "Expiry", "Synthetic", "V"]))
+            df = to_pandas(table.view(cols))
         if df.empty:
             return
         df["__key"] = list(zip(df["Symbol"].astype(str), df["Expiry"].astype(str)))
@@ -309,57 +345,80 @@ def run_dipbounce():
         df = df[df["__key"].isin(wanted)].sort_values("Time")
         if df.empty:
             return
-        for sym, exp, synth, v in zip(df["Symbol"], df["Expiry"], df["Synthetic"], df["V"]):
+        vts = df["VT"] if has_vt[0] else [None] * len(df)
+        for sym, exp, synth, v, vt in zip(df["Symbol"], df["Expiry"], df["Synthetic"], df["V"], vts):
             name = key_of.get((str(sym), str(exp)))
             if name:
-                update_tracking(name, synth, v)
+                update_tracking(name, synth, v, vt)
         print(f"{STRATEGY}: backfilled {len(df)} straddle_series point(s) from earlier today")
 
     def on_straddle(update, is_replay):
         """Every new straddle_series point (about once a minute): update the tracking, look for an entry, and check the time exit here too
         (nothing else runs on a fixed schedule in this script, since the CE legs' prices come from fo_market_data, not candles)."""
-        ch = update.added(["Time", "Symbol", "Expiry", "Synthetic", "V"])
+        cols = ["Time", "Symbol", "Expiry", "Synthetic", "V"] + (["VT"] if has_vt[0] else [])
+        ch = update.added(cols)
         if ch is not None:
-            for sym, exp, synth, v in zip(ch["Symbol"], ch["Expiry"], ch["Synthetic"], ch["V"]):
+            vts = ch["VT"] if has_vt[0] else [None] * len(ch["Symbol"])
+            for sym, exp, synth, v, vt in zip(ch["Symbol"], ch["Expiry"], ch["Synthetic"], ch["V"], vts):
                 name = key_of.get((str(sym), str(exp)))
                 if name is None:
                     continue
-                update_tracking(name, synth, v)
+                update_tracking(name, synth, v, vt)
                 check_entry(name)
         if past_exit() and not stopping:
             stopping.append(True)
             threading.Thread(target=time_stop, name=f"{STRATEGY}-time-exit", daemon=True).start()
 
     def check_entry(name):
+        """Every live filter below is a column of the straddle series itself -- Synthetic, V and VT -- and the one
+        historical filter ranks V against the SAVED straddle days. Nothing here reads the candles."""
         st = state[name]
-        if st["position"] is not None or not in_window() or not algo_sending(STRATEGY):
+        day = day_now()
+        if any(s2["position"] is not None for s2 in state.values()):       # one position at a time, across every underlying
+            return
+        if not in_window() or not algo_sending(STRATEGY):
+            return
+        if day["entries"] >= MAX_ENTRIES_PER_DAY:
+            return
+        if STOP_DAY_ON_PROFIT and day["won"]:                              # a trade closed green: the day is over
             return
         if time.time() - last_fail.get(name, 0.0) < FAIL_COOLDOWN_S:
             return
-        if not (st.get("new_low") and st["last_synth_pct"] is not None and st["last_synth_pct"] < 0):
+        dte = dte_of(name)
+        if dte is None or dte in SKIP_DTE:
+            count(f"refused by DTE {dte}")
             return
-        if not (st["last_v_pct"] is not None and st["last_v_pct"] < 0):
+        if not (st.get("last_synth_range_pos") is not None and st["last_synth_range_pos"] <= SYNTH_RANGE_MAX):
+            return                                                          # 1. the Synthetic is in the bottom of its own day
+        if not (st.get("last_range_pos") is not None and st["last_range_pos"] <= V_RANGE_MAX):
+            return                                                          # 2. ... and so is V
+        vt = st.get("last_vt")
+        if vt is None:
+            count("refused by VT (not known)")                              # before bar 15, after the expiry cut-off, or vt=False
             return
-        if not (st["last_range_pos"] is not None and st["last_range_pos"] <= V_RANGE_MAX):
+        if vt > VT_MAX:
+            count("refused by VT (vol being bid)")                          # VT above 1 is the opposite of the dip being bought
             return
         count("looked at")
-        if ABS_DAYS > 0:
-            try:
-                with exec_ctx:                                     # absolute() reads the candles / straddle tables and the saved day files
-                    r_price = absolute("pct_open", LEVEL, f"{name} FUT", ABS_DAYS)       # a PRICE: plain calendar days, nothing to do with the expiry
-                    r_v = absolute("v", V_LEVEL, name, V_CYCLES, ref="open")             # V is a straddle's COST: ranked against the same days to expiry, V_LEVEL="intradte"
-            except Exception as e:
-                count("ranking errors")
-                print(f"{name}: the ranking of the earlier days is not available ({e}); no trade this time")
-                return
-            if r_price[1] < 0 or not (r_price.pctile <= PCTILE_MAX):
-                count("refused by own days (price)")
-                return
-            if r_v[1] < 0 or not (r_v.pctile <= PCTILE_MAX):
-                count("refused by own days (V)")
-                return
+        try:
+            with exec_ctx:                                                  # reads the saved straddle_<day>.parquet files
+                r_v = absolute("v", V_LEVEL, name, V_CYCLES, ref="open")     # V is a straddle COST: same days to expiry, not calendar days
+        except Exception as e:
+            count("ranking errors")
+            print(f"{name}: the ranking of the earlier sessions is not available ({e}); no trade this time")
+            return
+        if r_v.n_valid < V_MIN_SESSIONS:
+            count("refused by own days (too few sessions)")
+            return
+        if r_v[1] < 0 or not (r_v.pctile <= PCTILE_MAX):
+            count("refused by own days (V)")                                # 3. V is not cheap for this point in the cycle
+            return
         if enter(name):
+            day["entries"] += 1
             count("entered")
+            print(f"{name}: entry {day['entries']} of {MAX_ENTRIES_PER_DAY} today (DTE {dte}, VT {vt:.3f}, "
+                  f"Synthetic {st['last_synth_range_pos']:.2f} and V {st['last_range_pos']:.2f} of today's range, "
+                  f"V percentile {r_v.pctile:.0f} of {r_v.n_valid} sessions)")
 
     # ---- the orders ------------------------------------------------------------------------------------------------------------------
     def cross_order(token, side, qty):
@@ -385,18 +444,17 @@ def run_dipbounce():
             print(f"{STRATEGY}: PF {pf} could not be unsubscribed ({e}); it keeps its slot until the stop")
 
     def exit_reason(pos, move):
-        """Why `move` (the spread's % P&L against its net entry debit) should exit now, or None. Same trailing rule as 11/13/14."""
-        if TRAIL_TRIGGER_PCT is not None and move >= TRAIL_TRIGGER_PCT:
-            if not pos["trailing"]:
-                pos["trailing"] = True
-                pos["lock"] = PROFIT_LOCK_PCT
-            if TRAIL_STEP_PCT is not None:
-                pos["lock"] = max(pos["lock"], move - TRAIL_STEP_PCT)
+        """Why `move` (the spread's % P&L against its net entry debit) should exit now, or None.
+        Target first, then the trail: it ARMS at TRAIL_TRIGGER_PCT and closes once the move has fallen
+        TRAIL_DROP_PCT below its best reading. Until it arms, the plain stop is what is watched."""
+        pos["peak"] = move if pos.get("peak") is None else max(pos["peak"], move)
         if TARGET_PCT is not None and move >= TARGET_PCT:
             return f"target {move:+.2f}%"
+        if TRAIL_TRIGGER_PCT is not None and pos["peak"] >= TRAIL_TRIGGER_PCT:
+            pos["trailing"] = True
         if pos["trailing"]:
-            if move <= pos["lock"]:
-                return f"profit-lock {move:+.2f}% (lock {pos['lock']:+.2f}%)"
+            if move <= pos["peak"] - TRAIL_DROP_PCT:
+                return f"trail {move:+.2f}% (peak {pos['peak']:+.2f}%)"
         elif move <= -STOP_PCT:
             return f"stop-loss {move:+.2f}%"
         return None
@@ -516,7 +574,7 @@ def run_dipbounce():
                                 "long_token": long_token, "short_token": short_token,
                                 "long_strike": legs["long_strike"], "short_strike": legs["short_strike"],
                                 "entry_long": entry_long, "entry_short": entry_short, "entry_net": entry_long - entry_short,
-                                "state": "entering", "trailing": False, "lock": None, "long_ok": None, "short_ok": None}
+                                "state": "entering", "trailing": False, "peak": None, "long_ok": None, "short_ok": None}
         pf_side[a_long["pf"]], pf_side[a_short["pf"]] = 1, 2       # so on_trade can net each leg's fills: the long CE is bought, the short CE sold
         tick_track((long_token, short_token), True)
         print(f"{name}: BUY {s['qty']} lot(s) {legs['long_strike']:g} CE at {entry_long:g}, SELL {s['qty']} lot(s) {legs['short_strike']:g} CE "
@@ -530,6 +588,12 @@ def run_dipbounce():
         if pos is None or pos["state"] != "open":
             return
         pos["state"] = "exiting"
+        if STOP_DAY_ON_PROFIT and (pos.get("peak") is not None) and not why.startswith("stop-loss"):
+            long_px, short_px = last_px.get(pos["long_token"]), last_px.get(pos["short_token"])
+            if long_px and short_px and pos["entry_net"]:
+                if 100.0 * ((long_px - short_px) / pos["entry_net"] - 1.0) > 0:
+                    day_now()["won"] = True                        # closed green: no further entry today
+                    print(f"{STRATEGY}: {name} closed in profit -- no more entries today (STOP_DAY_ON_PROFIT)")
         print(f"{name}: {why}, closing (net now {last_px.get(pos['long_token'], float('nan')):g} - "
               f"{last_px.get(pos['short_token'], float('nan')):g})")
         send_exit(pos["pf_long"]).add_done_callback(lambda f: settled(name, "long", "exit", f))
@@ -663,7 +727,11 @@ def run_dipbounce():
 
     def status():
         open_n = sum(1 for s in state.values() if s["position"] is not None)
-        print(f"{STRATEGY}: sending {'ON' if algo_sending(STRATEGY) else 'OFF'}, {open_n} open position(s), {len(state)} underlying(s)")
+        d = day_now()
+        print(f"{STRATEGY}: sending {'ON' if algo_sending(STRATEGY) else 'OFF'}, {open_n} open position(s), {len(state)} underlying(s); "
+              f"{d['entries']}/{MAX_ENTRIES_PER_DAY} entries today"
+              + (", a trade closed green so the day is over" if d["won"] else "")
+              + ("" if has_vt[0] else ", straddle_series has NO VT column so nothing can be entered"))
         for name, s in state.items():
             pos = s["position"]
             if pos is not None:
@@ -673,20 +741,21 @@ def run_dipbounce():
                 print(f"   {name:12} {pos['qty']} lot(s) ordered, filled {got_long}/{got_short} {pos['long_strike']:g}/{pos['short_strike']:g} CE "
                       f"net entry {pos['entry_net']:+.2f} now {long_px - short_px:+.2f} ({move:+.2f}%) PF {pos['pf_long']}/{pos['pf_short']} {pos['state']}")
             else:
-                print(f"   {name:12} flat   synth% {s['last_synth_pct']!r} v% {s['last_v_pct']!r} v-range {s['last_range_pos']!r}")
+                def _f(x):
+                    return "-" if x is None else f"{x:.2f}"
+                print(f"   {name:12} flat   DTE {dte_of(name)}  synth-range {_f(s.get('last_synth_range_pos'))}  "
+                      f"v-range {_f(s.get('last_range_pos'))}  VT {_f(s.get('last_vt'))}  (need <= {SYNTH_RANGE_MAX}, "
+                      f"<= {V_RANGE_MAX}, <= {VT_MAX})")
         print("   signals: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none yet"))
 
-    if ABS_DAYS > 0:                                               # read the earlier days of every underlying NOW (one read per day file for all of them), not at the first signal
-        try:
-            for warm_ref in ("open",):
-                absolute_warm("pct", LEVEL, sorted(f"{n} FUT" for n in state), ABS_DAYS, ref=warm_ref)
-            absolute_warm("v", V_LEVEL, sorted(state), V_CYCLES, ref="open")           # the V days are the expiry cycles', not the last V_CYCLES days
-        except Exception as e:
-            print(f"absolute(): the earlier days could not be preloaded ({e}); they are read at the first signal instead")
+    try:                                                           # read the earlier sessions of every underlying NOW (one read per day file for all of them), not at the first signal
+        absolute_warm("v", V_LEVEL, sorted(state), V_CYCLES, ref="open")               # the V days are the expiry cycles', not the last V_CYCLES days
+    except Exception as e:
+        print(f"absolute(): the earlier sessions could not be preloaded ({e}); they are read at the first signal instead")
     try:
         backfill_straddle()
     except Exception as e:
-        print(f"{STRATEGY}: the straddle_series backfill failed ({e}); today's open/running-low/range tracking starts from the first live point instead")
+        print(f"{STRATEGY}: the straddle_series backfill failed ({e}); today's open/range tracking starts from the first live point instead")
 
     tick_start()
     straddle_listener = watch("straddle_series", on_straddle, owner=STRATEGY)
