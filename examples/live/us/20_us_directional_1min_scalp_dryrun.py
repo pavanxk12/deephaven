@@ -699,12 +699,16 @@ def run_directional():
         if pos is None or pos["state"] != "open":
             return
         st = pf_state(pos["pf"])
-        if st is not None and (st.squared or st.paused):            # the operator closed or froze this portfolio from the console: an exit of ours would open a
-            print(f"{symbol_of[token]}: {why}, but PF {pos['pf']} was "   # brand-new opposite position against a book that is already flat
-                  f"{'squared up' if st.squared else 'paused'} by {st.by}; dropping it, no exit sent")
+        if st is not None and st.squared:                           # the operator closed this portfolio from the console, so the engine has already closed those
+            print(f"{symbol_of[token]}: {why}, but PF {pos['pf']} was squared up by {st.by}; "    # shares: an exit of ours would open a brand-new opposite
+                  f"dropping it, no exit sent")                     # position against a book that is already flat
             position.pop(token, None)
             maybe_untrack(token)
             return
+        if st is not None and st.paused:                            # PAUSED is NOT squared up: the pause cancels whatever is still RESTING on the entry portfolio
+            print(f"{symbol_of[token]}: {why}: PF {pos['pf']} is paused by {st.by}, but its fills are still open; "     # and leaves the fills alone. The exit is a
+                  f"the exit goes out on a new portfolio")          # NEW portfolio either way, so the entry's pause does not stand in its way -- dropping the
+                                                                    # position here left the shares on the book with nothing watching them (Pause all, then Square up all)
         qty_open = filled.get(pos["pf"], 0) - pos.get("closed", 0)      # the entry's own fills, less whatever an earlier exit of this position already closed
         if qty_open <= 0:
             print(f"{symbol_of[token]}: {why}, but PF {pos['pf']} shows no confirmed fill yet; nothing to close")
@@ -727,6 +731,9 @@ def run_directional():
                 q = int(qty)
                 opens = pf_side.get(pf)                             # fills are NETTED, not summed: a fill on the opening side adds, one on the other side
                 filled[pf] = filled.get(pf, 0) + (q if opens is None or int(bs) == opens else -q)   # (a squareup) takes away, so `filled` is the real live size
+                c = chase.get(pf)                                   # the fills say this order is done, so stop chasing it HERE, entry or exit alike: chase_check
+                if c is not None and filled[pf] >= c["qty"] > 0:    # makes the same check, but only when the next tick of that token reaches it -- and until then
+                    chase.pop(pf, None)                             # release_remaining() would cancel (pause) a portfolio whose order is already complete and idle
                 for tok, pos in list(position.items()):             # an exit that has now filled in full closes its position AT ONCE, rather than waiting out
                     if pos.get("exit_pf") == pf and filled[pf] >= pos.get("exit_qty", 0) > 0:       # UNSUB_AFTER_S: the portfolio still goes at the timer, but the
                         position.pop(tok, None)                     # stock is free to be entered again as soon as it is really flat

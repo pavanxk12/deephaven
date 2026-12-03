@@ -463,3 +463,93 @@ def test_the_stop_unsubscribes_the_portfolios_it_still_holds(tmp_path, fake_dh, 
     exit_pf = int(exit_subs[1].rsplit(".", 1)[1])
     assert exit_pf in unsubbed, f"the exit portfolio was left subscribed: {sorted(unsubbed)}"
     svc.on_stop()
+
+
+def test_an_exit_that_filled_in_full_is_not_cancelled_again_at_the_stop(tmp_path, fake_dh, monkeypatch):
+    """release_remaining() cancels (pauses) whatever is still being chased before it unsubscribes it, since an unsubscribe
+    destroys a working order. An exit whose fills are already in is NOT still being chased: on_trade closes its position at
+    once, so it must drop the chase there too. It used to be dropped only by chase_check, which needs a tick of that token to
+    arrive -- so a stop in the seconds after the fill sent a pause to a portfolio that was already complete and idle."""
+    last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
+    ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch,
+                                              **{'CLOSE_WAIT_S = P["CLOSE_WAIT_S"]': "CLOSE_WAIT_S = 5.0",
+                                                 'UNSUB_AFTER_S = P["UNSUB_AFTER_S"]': "UNSUB_AFTER_S = 600.0"})   # long: release_exit must not be what clears it
+    entry = last - 0.25
+    feed(fake_dh, [entry])
+    assert wait_for(lambda: len(wire.sent) == 1)
+    subject, _, params = wire.sent[0]
+    entry_pf = int(subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + entry_pf, 1, params["QTY"])                        # the entry filled in full
+    time.sleep(0.3)
+
+    stopped = []
+    stopper = threading.Thread(target=lambda: stopped.append(ns["meanrevert_stop"]()), daemon=True)
+    stopper.start()
+    assert wait_for(lambda: sum(1 for _, lab, _ in wire.sent if lab == "subscribe") == 2, 8.0)        # the exit the stop fired
+    ex_subject, _, ex_params = [t for t in wire.sent if t[1] == "subscribe"][1]
+    exit_pf = int(ex_subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + exit_pf, 2, ex_params["QTY"])                      # it fills in full, and no tick of that token follows
+    stopper.join(20.0)
+    assert not stopper.is_alive()
+    for pf in (entry_pf, exit_pf):                                                            # the entry's order was complete too, long before the stop
+        on_pf = [lab for s, lab, _ in wire.sent if int(s.rsplit(".", 1)[1]) == pf]
+        assert on_pf == ["subscribe", "unsubscribe"], (pf, on_pf)                             # no pause_unpause: nothing was resting to cancel
+    svc.on_stop()
+
+
+def test_a_paused_entry_portfolio_does_not_stop_the_exit_going_out(tmp_path, fake_dh, monkeypatch):
+    """Pause all, then Square up all -- what an operator who wants out actually clicks. A pause cancels whatever is still
+    RESTING on the entry portfolio; it does not touch the shares that already filled, and the exit is a NEW portfolio
+    anyway, so the entry's pause is nothing to do with it. arm_exit used to treat paused like squared up and throw the
+    position away, which left the shares on the book with no exit sent and nothing watching them."""
+    last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
+    ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch,
+                                              **{'CLOSE_WAIT_S = P["CLOSE_WAIT_S"]': "CLOSE_WAIT_S = 5.0",
+                                                 'UNSUB_AFTER_S = P["UNSUB_AFTER_S"]': "UNSUB_AFTER_S = 600.0"})   # the entry PF is still subscribed, so pf_state sees it
+    entry = last - 0.25
+    feed(fake_dh, [entry])
+    assert wait_for(lambda: len(wire.sent) == 1)
+    subject, _, params = wire.sent[0]
+    entry_pf = int(subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + entry_pf, 1, params["QTY"])                        # the entry filled in full: those shares are open
+    time.sleep(0.3)
+    svc.states.record(USER_ID, entry_pf, "pause_unpause", {"Action": "Pause"}, "operator")    # the console's Pause all
+    assert svc.states.get(USER_ID, entry_pf).paused
+
+    stopped = []
+    stopper = threading.Thread(target=lambda: stopped.append(ns["meanrevert_stop"]()), daemon=True)
+    stopper.start()
+    assert wait_for(lambda: sum(1 for _, lab, _ in wire.sent if lab == "subscribe") == 2, 8.0), \
+        [lab for _, lab, _ in wire.sent]                                                      # the exit went out in spite of the pause
+    ex_subject, _, ex_params = [t for t in wire.sent if t[1] == "subscribe"][1]
+    assert int(ex_subject.rsplit(".", 1)[1]) != entry_pf                                      # on its own new portfolio, not the paused one
+    assert ex_params["SIDE"] == 2 and ex_params["QTY"] == params["QTY"]                        # the other way round, for exactly what filled
+    fills(fake_dh, USER_ID * PF_PER_USER + int(ex_subject.rsplit(".", 1)[1]), 2, ex_params["QTY"])
+    stopper.join(20.0)
+    assert not stopper.is_alive()
+    assert not any("STILL OPEN" in str(c) for c in wire.sent)                                 # the exit filled, so nothing was left open
+    assert "squareup" not in [lab for _, lab, _ in wire.sent]                                 # and it was closed with a limit order, never a squareup
+    svc.on_stop()
+
+
+def test_a_squared_up_entry_portfolio_still_stops_the_exit(tmp_path, fake_dh, monkeypatch):
+    """The other half of the same check, which must NOT change: a console Square up of the entry portfolio really does
+    close those shares in the engine, so an exit of ours would open a brand-new opposite position against a flat book."""
+    last = write_history(tmp_path, ["2020-01-14", "2020-01-15"])
+    ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch,
+                                              **{'CLOSE_WAIT_S = P["CLOSE_WAIT_S"]': "CLOSE_WAIT_S = 3.0",
+                                                 'UNSUB_AFTER_S = P["UNSUB_AFTER_S"]': "UNSUB_AFTER_S = 600.0"})
+    entry = last - 0.25
+    feed(fake_dh, [entry])
+    assert wait_for(lambda: len(wire.sent) == 1)
+    subject, _, params = wire.sent[0]
+    entry_pf = int(subject.rsplit(".", 1)[1])
+    fills(fake_dh, USER_ID * PF_PER_USER + entry_pf, 1, params["QTY"])
+    time.sleep(0.3)
+    svc.states.record(USER_ID, entry_pf, "squareup", None, "operator")                        # the console closed it: the book is flat
+    assert svc.states.get(USER_ID, entry_pf).squared
+
+    ns["meanrevert_exit_all"]()                                                               # arms nothing: the position is dropped instead
+    time.sleep(0.5)
+    assert sum(1 for _, lab, _ in wire.sent if lab == "subscribe") == 1, [lab for _, lab, _ in wire.sent]
+    svc.on_stop()
