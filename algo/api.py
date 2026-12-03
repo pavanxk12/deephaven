@@ -168,9 +168,13 @@ def _vt_config():
     today = datetime.now(mk.zone).strftime("%Y-%m-%d")
     clocks, steps = vt_clock.load_clocks(_vt_dir(app), today, minutes)
     own = sum(1 for c in clocks.values() if c.source == "own")
-    if not own:
-        print(f"VT: no clock built for {today} (run vt_refresh() before the open): every symbol is on a flat "
-              f"clock, which ignores the intraday shape. The ClockSrc column says so on every row.")
+    if not steps:
+        print(f"VT: nothing built for {today}. Run vt_refresh() first -- without the strike steps there is no "
+              f"moneyness to clamp and no expiry floor, so the VT column will be EMPTY on every row, not merely weak.")
+    elif not own:
+        print(f"VT: strike steps for {len(steps)} symbols, but no intraday clock for {today} (vt_refresh() found "
+              f"too few saved days): every symbol is on a flat clock, which ignores the U-shape of the day. "
+              f"VT is still produced and the ClockSrc column says 'flat' on every row.")
     observed = [d for d, _ in vt_clock.days_of(app.paths.saved, "candles_")]
     observed += [d for d, _ in vt_clock.days_of(app.paths.saved, "straddle_")]
     holidays = vt_clock.read_json(vt_clock.VtFiles(_vt_dir(app)).holidays, []) or []
