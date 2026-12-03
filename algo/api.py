@@ -90,13 +90,20 @@ def candles_stop() -> None:
     _app().stop("candles")
 
 
-def straddle_start(n: int = 0, symbols=None, **config) -> None:
+def straddle_start(n: int = 0, symbols=None, vt: bool = False, **config) -> None:
     """Start the straddle series (V / D) -> `straddle_series`.
     n = how many option expiries beyond the nearest: 0 = nearest only, 1 = nearest + next, 2 = three nearest, ...
     Weeklies count as expiries; each expiry uses the future that matches it (weekly options use the monthly future).
-    `symbols=["NIFTY", "BANKNIFTY"]` limits it; default is every symbol with a future and options."""
+    `symbols=["NIFTY", "BANKNIFTY"]` limits it; default is every symbol with a future and options.
+
+    `vt=True` adds the VT columns (algo.series.vt): V with its time decay removed, so what is left is the market
+    re-pricing how much it expects the index to move. It needs a variance clock, which vt_refresh() builds from
+    the saved days -- run that before the open. Without those files every symbol falls back to a flat clock and
+    says so in the ClockSrc column, so the numbers are still produced but are weaker, and a reader can tell."""
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
         raise ValueError("n must be 0, 1, 2, ... (0 = nearest expiry only)")
+    if vt:
+        config["vt"] = _vt_config()
     candles = _app().get("candles")
     if candles is not None and getattr(candles, "expiries", None) is not None and candles.expiries < n + 1:
         print(f"warning: candles were started with expiries={candles.expiries} but straddle_start({n}) needs the {n + 1} nearest "
@@ -108,6 +115,75 @@ def straddle_start(n: int = 0, symbols=None, **config) -> None:
 def straddle_stop() -> None:
     """Stop the straddle series."""
     _app().stop("straddle")
+
+
+def _vt_dir(app) -> str:
+    """Where the VT inputs live: beside the saved days, which is where the straddle files they are built from are."""
+    return app.paths.saved
+
+
+def _session_bounds(mk):
+    """(minutes in the session, minutes from midnight to the open) for this market."""
+    a, b = mk.session
+    open_min = a.hour * 60 + a.minute
+    return (b.hour * 60 + b.minute) - open_min, open_min
+
+
+RHO_STALE_SESSIONS = 5          # rebuild rho when the stored one is this many sessions old (it drifts ~0.015 a session)
+
+
+def vt_refresh(day: str | None = None, rho: "bool | str" = "auto") -> dict:
+    """Build the VT inputs for `day` (default today) from the saved days, and write them beside them.
+
+    Run it before the open. Two cadences, because they cost very different amounts:
+      * the intraday variance shape is DAILY and reads only the saved straddle files (about a second);
+      * rho reads the CANDLE files, which is the slow part (a minute), and drifts about 0.015 a session -- so
+        `rho="auto"` (the default) rebuilds it only when the stored one is more than RHO_STALE_SESSIONS old.
+        `rho=True` forces it, `rho=False` always reuses what is there.
+    rho cannot come from the straddle series: that starts a minute after the open, which puts the largest minute
+    of the day on the wrong side of the ratio (measured on NIFTY: 0.518 against a true 0.358)."""
+    from algo.series import vt_clock
+    app = _app()
+    mk = app.market
+    minutes, open_min = _session_bounds(mk)
+    day = day or datetime.now(mk.zone).strftime("%Y-%m-%d")
+    if rho == "auto":
+        have = vt_clock.read_json(vt_clock.VtFiles(_vt_dir(app)).rho, {}) or {}
+        asof = have.get("asof")
+        sessions = [d for d, _ in vt_clock.days_of(app.paths.saved, "candles_")]
+        rho = asof is None or len([d for d in sessions if d > asof]) >= RHO_STALE_SESSIONS
+    out = vt_clock.refresh(app.paths.saved, _vt_dir(app), day, minutes, open_min, rho_too=bool(rho))
+    print(f"VT inputs for {day}: {out['shape']} symbols with their own clock, {out['steps']} strike steps, "
+          f"rho for {out['rho']} (as of {out['rho_asof']})")
+    return out
+
+
+def _vt_config():
+    """The VtConfig for today, from whatever vt_refresh() last wrote."""
+    from algo.series import vt_clock
+    from algo.series.vt import VtConfig
+    app = _app()
+    mk = app.market
+    minutes, open_min = _session_bounds(mk)
+    today = datetime.now(mk.zone).strftime("%Y-%m-%d")
+    clocks, steps = vt_clock.load_clocks(_vt_dir(app), today, minutes)
+    own = sum(1 for c in clocks.values() if c.source == "own")
+    if not own:
+        print(f"VT: no clock built for {today} (run vt_refresh() before the open): every symbol is on a flat "
+              f"clock, which ignores the intraday shape. The ClockSrc column says so on every row.")
+    observed = [d for d, _ in vt_clock.days_of(app.paths.saved, "candles_")]
+    observed += [d for d, _ in vt_clock.days_of(app.paths.saved, "straddle_")]
+    holidays = vt_clock.read_json(vt_clock.VtFiles(_vt_dir(app)).holidays, []) or []
+    through = (datetime.now(mk.zone) + timedelta(days=200)).strftime("%Y-%m-%d")     # far enough for any expiry
+    cal = vt_clock.forward_calendar(observed, through, holidays)
+    # The expiry-day cut-off, from the specification: bar 300 of 375 on NSE (14:15 IST), bar 380 of 390 on US
+    # 0DTE (15:50 ET). Past it the fair value heads to ~0 while a straddle cannot trade below its tick floor, so
+    # implied sigma explodes for microstructure reasons. Both numbers were set on INDEX straddles; measured on
+    # single stocks the blow-up starts far earlier (median VT already 1.2 by 12:15 on an expiry day), so a stock
+    # book may want this much tighter.
+    cutoff = 380 if mk.code == "US" else 300
+    return VtConfig(session_open=mk.session[0], minutes=minutes, calendar=cal,
+                    clocks=clocks, steps=steps, expiry_cutoff=min(cutoff, minutes))
 
 
 def absolute(series: str, level: str, symbol: str, n: int = 22, ref=None, now: "float | None" = None, at=None):
@@ -304,7 +380,7 @@ def _clock(text, what: str):
 CLOSE_WAIT_S = 30.0          # after the straddle has been built from the day's candles: let it settle before the tables are saved
 
 
-def _close_day(straddle_n: "int | None" = None) -> None:
+def _close_day(straddle_n: "int | None" = None, vt: bool = False) -> None:
     """The end of the day, in this order:
         1. the candles are stopped (their table stays, holding the whole day);
         2. the straddle series is started once: it is built from that table, so it holds the whole day (a straddle that is already running is left as it is, a restart would empty it);
@@ -318,7 +394,7 @@ def _close_day(straddle_n: "int | None" = None) -> None:
     started = False
     if straddle_n is not None and app.get("straddle") is None:
         if app.has("candles"):
-            straddle_start(straddle_n)
+            straddle_start(straddle_n, vt=vt)
             started = True
         else:
             print("straddle: not started, there is no candles table (the candles never ran today)")
@@ -338,7 +414,7 @@ def _close_day(straddle_n: "int | None" = None) -> None:
 
 def day_auto(master: str | None = None, candles: str | None = None, services: str | None = None, close: str | None = None, *, users=(3, 4), nats_ip: str | None = None,
              nats_port: int | None = None, timeframe: str = "1min", source: str = "auto", console: bool = True, weekdays_only: bool = True,
-             retries: int = 10, retry_s: float = 60.0, straddle: "int | bool | None" = None, stop: bool = False) -> None:
+             retries: int = 10, retry_s: float = 60.0, straddle: "int | bool | None" = None, vt: bool = False, stop: bool = False) -> None:
     """Start the day by itself, every trading day, at times of the exchange's clock (NSE: Asia/Kolkata, US: America/New_York):
         master    the contract master (master_build) at `master`                                      default NSE 09:00:00
         candles   candles_start(timeframe) at `candles`                                               default NSE 09:14:30
@@ -351,6 +427,8 @@ def day_auto(master: str | None = None, candles: str | None = None, services: st
     day_auto()                                  the defaults above
     day_auto("08:45", "09:10", "09:10:05", "15:35")   your own times ("HH:MM" or "HH:MM:SS");  day_auto(stop=True) switches it off (what is already running keeps running)
     straddle=False leaves the straddle out of the close, straddle=1 starts the two nearest expiries (default: NSE straddle_start(0), the US none); one that is already running is not restarted.
+    vt=True adds a `vt` step at the master's time that builds the variance clock from the SAVED days (vt_refresh:
+                  a second most days, a minute on the weekly rho rebuild), and starts the straddle with its VT columns.
     A container started after the close does not start the candles (they would build nothing); the master, registry, NATS and console still start.
     At one time the steps run in this order: master, candles, registry, NATS, console. A step already due when you call it (the container came up late) runs at once;
     one that fails (Postgres not ready, the feed not up yet) is tried again every `retry_s` seconds, `retries` times. `source` is master_build's: "auto" = Postgres,
@@ -371,10 +449,12 @@ def day_auto(master: str | None = None, candles: str | None = None, services: st
         raise ValueError(f"the candles ({at_candles}) cannot start before the master ({at_master}): they are built from its contracts")
     if at_close is not None and at_close <= at_candles:
         raise ValueError(f"the close ({at_close}) must come after the candles start ({at_candles})")
-    steps = [Step("master", at_master, lambda: master_build(source=source)),
-             Step("candles", at_candles, lambda: candles_start(timeframe), until=at_close),
-             Step("registry", at_services, lambda: registry_start()),
-             Step("nats", at_services, lambda: nats_start(nats_ip, nats_port, users=users))]
+    steps = [Step("master", at_master, lambda: master_build(source=source))]
+    if vt:                                                     # before anything can use it: the clock is built from
+        steps.append(Step("vt", at_master, lambda: vt_refresh()))   # the SAVED days, so it needs nothing running
+    steps += [Step("candles", at_candles, lambda: candles_start(timeframe), until=at_close),
+              Step("registry", at_services, lambda: registry_start()),
+              Step("nats", at_services, lambda: nats_start(nats_ip, nats_port, users=users))]
     if console:
         def open_console():
             from algo.ui.console import Console
@@ -384,7 +464,7 @@ def day_auto(master: str | None = None, candles: str | None = None, services: st
     if n_straddle is not None and (isinstance(n_straddle, bool) or not isinstance(n_straddle, int) or n_straddle < 0):
         raise ValueError(f"straddle must be 0, 1, 2, ... (how many expiries beyond the nearest), False or None, got {straddle!r}")
     if at_close is not None:
-        steps.append(Step("close", at_close, lambda: _close_day(n_straddle)))
+        steps.append(Step("close", at_close, lambda: _close_day(n_straddle, vt)))
     _run(DaySchedule(steps, weekdays_only=weekdays_only, retries=retries, retry_s=retry_s))
 
 
@@ -713,7 +793,7 @@ def algo_status() -> None:
 GROUPS = {
     "MASTER (contracts)": ("master_build", "contract", "contracts", "expiries", "strikes", "nearest_strikes"),
     "CANDLES": ("candles_start", "candles_stop", "last_price", "last_candles"),
-    "STRADDLE and END OF DAY": ("straddle_start", "straddle_stop", "eod_save", "eod_load", "eod_auto"),
+    "STRADDLE and END OF DAY": ("straddle_start", "straddle_stop", "vt_refresh", "eod_save", "eod_load", "eod_auto"),
     "PORTFOLIOS (the book)": ("registry_start", "registry_connect", "registry_stop", "pf_create", "pf_register", "pf_list"),
     "NATS (commands)": ("nats_start", "nats_connect", "nats_add_user", "nats_restart", "nats_stop", "nats_send", "pf_subscribe", "pf_pause",
                         "pf_unpause", "pf_squareup", "pf_unsubscribe", "pf_apply", "nats_block", "nats_unblock"),
@@ -743,7 +823,7 @@ def algo_help(name: str | None = None) -> None:
 
 FUNCTIONS = (master_build, contract, contracts, expiries, strikes, nearest_strikes, last_price, last_candles,
              candles_start, candles_stop,
-             straddle_start, straddle_stop, eod_save, eod_load, eod_auto, day_auto, nats_start, nats_restart, nats_connect, nats_add_user, nats_stop, nats_send,
+             straddle_start, straddle_stop, vt_refresh, eod_save, eod_load, eod_auto, day_auto, nats_start, nats_restart, nats_connect, nats_add_user, nats_stop, nats_send,
              pf_subscribe, pf_pause, pf_unpause, pf_squareup, pf_unsubscribe, pf_apply, nats_block, nats_unblock,
              registry_start, registry_connect, registry_stop, pf_create, pf_register, pf_list, algo_start, algo_stop, pf_track,
              pf_assign, pf_activate, pf_leg, pf_mark, pf_cooling, pf_allowed, algo_sending, watch, algo_portfolios, algo_pause, algo_unpause, algo_exit,

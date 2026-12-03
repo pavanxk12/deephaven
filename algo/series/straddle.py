@@ -18,6 +18,7 @@ import pandas as pd
 from algo.core import log
 from algo.core.nulls import good_price
 from algo.core.plugin import Plugin
+from algo.series.vt import VT_COLUMNS, VT_EMPTY, VT_IS_TEXT, VtConfig, add_vt   # noqa: F401  (VtConfig types the field)
 
 _log = log.get("straddle")
 
@@ -35,6 +36,8 @@ class StraddleConfig:
     vix_n_forward: int = 4                      # average the synthetic forward over this many least-|C-P| strikes (3-5)
     vix_max_spread_pct: float = 0.30            # reject a quote whose (ask-bid)/mid exceeds this
     vix_min_knots: int = 3                      # need at least this many good quotes to spline-repair a rejected one
+    vt: "VtConfig | None" = None                # the VT columns (algo.series.vt); None = they are not produced at all,
+                                                # so a reader that does not know about them sees exactly what it used to
 
 
 @dataclass(frozen=True)
@@ -233,8 +236,14 @@ class StraddleEngine:
     COLUMNS = ("Time", "Symbol", "Expiry", "Fut", "ATMStrike", "ATMStraddle", "MinStrike", "V",
                "Cost", "CumCost", "D", "AltCost", "AltCumCost", "AltD", "Synthetic", "IV")
 
+    @property
+    def columns(self) -> tuple:
+        """The columns this engine actually produces: the VT ones only when VT is configured."""
+        return self.COLUMNS + (VT_COLUMNS if self.cfg.vt is not None else ())
+
     def __init__(self, defs: dict, cfg: StraddleConfig):
         self.defs, self.cfg = defs, cfg
+        self._vt: dict = {}                                 # (symbol, expiry) -> VtState, kept across the day
         self.px: dict[int, tuple[float, float]] = {}        # token -> (price, timestamp)
         self.bidask: dict[int, tuple[float, float, float]] = {}   # token -> (bid, ask, timestamp), for the VIX IV
         self._state: dict[tuple, _State] = {}
@@ -281,6 +290,12 @@ class StraddleEngine:
                 continue
             if row is not None:
                 rows.append(row)
+        if self.cfg.vt is not None:
+            try:
+                rows = add_vt(rows, when, self.cfg.vt, self._vt)    # one vectorised pass for every series at once:
+            except Exception as e:                                  # per series it would cost far more than it saves
+                _log.warning("VT failed for %s: %r", stamp, e)      # VT is an indicator, never a reason to lose the row
+                rows = [r + VT_EMPTY for r in rows]
         return rows
 
     def _price(self, token: int, now_ts: float):
@@ -449,7 +464,9 @@ class Straddle(Plugin):
         self.follow("candles", self._restart)
         s = dht.string
         d = dht.double
-        self._writer = DynamicTableWriter(dict(zip(StraddleEngine.COLUMNS, (s, s, s, d, d, d, d, d, d, d, d, d, d, d, d, d))))
+        types = (s, s, s, d, d, d, d, d, d, d, d, d, d, d, d, d)             # Time, Symbol, Expiry are text, the rest numbers
+        types += tuple(s if is_text else d for is_text in VT_IS_TEXT)[:len(self.engine.columns) - len(types)]
+        self._writer = DynamicTableWriter(dict(zip(self.engine.columns, types)))
         app.publish("straddle_series", self._writer.table)
 
         opt_tokens = {t for d in defs.values() for t in (*d.ce, *d.pe)}

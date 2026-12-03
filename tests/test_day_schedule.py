@@ -189,7 +189,7 @@ def test_the_close_stops_the_candles_starts_the_straddle_waits_30_seconds_saves_
         {"table": "candles", "status": "saved", "rows": 10, "path": "c.parquet"}, {"table": "straddle_series", "status": "saved", "rows": 5, "path": "s.parquet"}])
     monkeypatch.setattr(app, "stop", lambda name: events.append(("stop", name)))
     monkeypatch.setattr(app, "has", lambda name: True)
-    monkeypatch.setattr(api, "straddle_start", lambda n: events.append(("straddle_start", n)))
+    monkeypatch.setattr(api, "straddle_start", lambda n, **k: events.append(("straddle_start", n)))
     monkeypatch.setattr("time.sleep", lambda s: events.append(("wait", s)))
     api.day_auto()
     close = seen[0].steps[-1]
@@ -251,7 +251,7 @@ def test_a_running_straddle_is_not_started_again_and_nothing_starts_without_cand
     app, calls, seen = session
     events = []
     monkeypatch.setattr(api, "save_tables", lambda a, tables: events.append("save") or [{"table": "candles", "status": "saved", "rows": 1, "path": "c"}])
-    monkeypatch.setattr(api, "straddle_start", lambda n: events.append(("straddle_start", n)))
+    monkeypatch.setattr(api, "straddle_start", lambda n, **k: events.append(("straddle_start", n)))
     monkeypatch.setattr(app, "stop", lambda name: None)
     monkeypatch.setattr("time.sleep", lambda s: events.append("wait"))
     app.plugins["straddle"] = object()                                                                  # already running: left as it is, no wait
