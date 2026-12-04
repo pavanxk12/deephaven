@@ -218,8 +218,12 @@ def run_directional():
     if USE_V:
         if current().get("straddle") is None:                      # the V of today comes from the straddle series: start it here (it builds the whole day from the candles first, so a late start is fine)
             try:
-                straddle_start(STRADDLE_N)
-                print(f"{STRATEGY}: the straddle was not running: straddle_start({STRADDLE_N}) sent from here (it needs the candles WITH the options; it is stopped by the end-of-day step)")
+                straddle_start(STRADDLE_N, vt=True)             # vt=True even though THIS script does not read VT: whichever strategy
+                print(f"{STRATEGY}: the straddle was not running: straddle_start({STRADDLE_N}, vt=True) sent from here "   # starts the straddle
+                      f"(it needs the candles WITH the options; it is stopped by the end-of-day step)")                   # decides for every other one
+                                                                   # whether the VT columns exist at all, and a script that needs them
+                                                                   # (19) cannot add them to a series that is already running. The columns
+                                                                   # cost ~0.3 ms a minute and nothing that ignores them even sees them.
             except Exception as e:
                 print(f"{STRATEGY}: the straddle could not be started ({e}); the V filters will refuse every entry until it runs: straddle_start({STRADDLE_N}), with the options in the candles")
         else:
