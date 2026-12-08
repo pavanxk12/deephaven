@@ -40,6 +40,23 @@
 #   * algo_on_close is registered, so the console's / the UI's "Square up all", algo_exit, algo_stop and the 15:45 time exit all
 #     converge on the same close_out() -- limit orders, never a squareup. This is also what makes the console show the US button.
 #
+# THE LEGS ARE SEQUENTIAL, NOT SIMULTANEOUS -- the one place 24 differs from 19 and 23 in the ORDER half, and it is deliberate:
+#
+#     stage 1   BUY the long PE, and nothing else.
+#     stage 2   only once the long's fills are CONFIRMED by orders_trade, SELL the short PE -- sized to what the long REALLY
+#               filled, never to what was ordered, so the short can never be the larger of the two.
+#
+# So there is never a moment when this strategy is short an option without already holding the one that caps the loss. If stage 1
+# never fills, nothing is open at all. If stage 2 never fills, a long put is held -- a small defined debit -- and the script closes
+# it. (19 sends BUY then SELL back to back, which is the right order but still leaves a window; 23 sends SELL first, which leaves a
+# NAKED SHORT PUT if the buy never lands.) The same principle reverses on the way out: legs_in_close_order() buys the short back
+# first, so a failed second send leaves a long put rather than a naked short.
+#
+# WHAT IT COSTS: the credit is NOT locked in at the signal. The short goes out seconds later at whatever it is then worth, so the
+# credit taken can differ from the one the signal saw, and a sharp bounce in between shrinks it. fire_short() re-checks that it is
+# still a credit at all and unwinds the long rather than sell into a debit. The short is FORCED at its spread deadline rather than
+# dropped, because half a spread is not the position the signal asked for and a lone long put only decays on DTE 0.
+#
 # THE VT CUT-OFF IS NOT A PROBLEM HERE, AND THAT IS DELIBERATE. VT stops being published after bar 380 of 390 on US (15:50 ET,
 # algo/api.py), because past it the fair value heads to ~0 while a straddle cannot trade below its tick floor. EXIT_AT is 15:45,
 # BEFORE that cut-off, so the VT exit is alive for every minute this script can hold a position. (India's 23 has EXIT_AT 15:10
@@ -195,44 +212,8 @@ def run_dipbounce_put_us():
     CHASE_EVERY_S = P["CHASE_EVERY_S"]
     FEED_TABLE = P["FEED_TABLE"]
     FAIL_COOLDOWN_S = P["FAIL_COOLDOWN_S"]
-    FILL_QTY_UNIT = str(P["FILL_QTY_UNIT"]).strip().lower()
     # ==========================================================================
 
-    if FILL_QTY_UNIT not in ("auto", "lots", "units"):
-        raise ValueError("FILL_QTY_UNIT must be 'auto', 'lots' or 'units': which unit orders_trade's fill_quantity is reported in. QTY "
-                         "is sent in LOTS and every exit here is sized from the fills, so reading them in the wrong unit scales the "
-                         "closing order by the contract's lot size. 'auto' settles it from the first fill (a fill can never exceed what "
-                         "was ordered, so filled > ordered proves units) and says what it concluded.")
-
-    if not (0 <= PCTILE_MAX <= 100) or not (0 <= V_RANGE_MAX <= 1) or not (0 <= SYNTH_RANGE_MAX <= 1):
-        raise ValueError("PCTILE_MAX must be 0 to 100, and V_RANGE_MAX / SYNTH_RANGE_MAX 0 to 1")
-    if not (isinstance(VT_RUN, int) and VT_RUN >= 0) or not (VT_OUT > VT_MAX):
-        raise ValueError("VT_RUN must be a whole number from 0, and VT_OUT above VT_MAX (the exit is a RISE in VT, the entry needs it low)")
-    if ROLL_DROP is not None and not ROLL_DROP > 0:
-        raise ValueError("ROLL_DROP must be above 0 (points the Synthetic falls before the spread is rolled down), or None for no roll")
-    if not (isinstance(MAX_ENTRIES_PER_DAY, int) and MAX_ENTRIES_PER_DAY >= 1) or not (isinstance(V_MIN_SESSIONS, int) and 1 <= V_MIN_SESSIONS <= V_CYCLES):
-        raise ValueError("MAX_ENTRIES_PER_DAY must be a whole number from 1, and V_MIN_SESSIONS from 1 to V_CYCLES")
-    if MAX_ROLLS_PER_DAY is not None and not (isinstance(MAX_ROLLS_PER_DAY, int) and MAX_ROLLS_PER_DAY >= 0):
-        raise ValueError("MAX_ROLLS_PER_DAY must be a whole number from 0 (how many ROLLS a day may take, on top of the entries "
-                         "MAX_ENTRIES_PER_DAY allows), or None for no limit on them")
-    if V_LEVEL not in ("intraday", "intraweek", "intramonth", "intradte") or not (isinstance(V_CYCLES, int) and 1 <= V_CYCLES <= 400):
-        raise ValueError("V_LEVEL must be 'intradte' (one day per expiry cycle, same days to expiry as today -- what V should be ranked "
-                         "against) or one of 'intraday' / 'intraweek' / 'intramonth', and V_CYCLES a whole number from 1 to 400")
-    if not ONLY_DTE:
-        raise ValueError("ONLY_DTE must name at least one days-to-expiry value")
-    if not (WINDOW[0] < EXIT_AT and isinstance(MAX_PORTFOLIOS, int) and MAX_PORTFOLIOS >= 0 and (UNSUB_AFTER_S is None or UNSUB_AFTER_S >= 0)
-            and ((TRAIL_TRIGGER_PCT is None) == (TRAIL_DROP_PCT is None)) and (TRAIL_TRIGGER_PCT is None or (TRAIL_TRIGGER_PCT > 0 and TRAIL_DROP_PCT > 0))
-            and (TARGET_PCT is None or TARGET_PCT > 0) and (STOP_PCT is None or STOP_PCT > 0)):
-        raise ValueError("EXIT_AT must be after the window opens, TRAIL_TRIGGER_PCT and TRAIL_DROP_PCT must both be None or both set and "
-                         "above 0, and TARGET_PCT / STOP_PCT (if set) above 0")
-    if not (SPREAD_MAX > 0 and SPREAD_WAIT_S > 0 and isinstance(CHASE_TRIES, int) and CHASE_TRIES >= 0 and CHASE_EVERY_S > 0
-            and isinstance(EXIT_SETTLE_TRIES, int) and EXIT_SETTLE_TRIES >= 1 and CLOSE_WAIT_S > 0):
-        raise ValueError("SPREAD_MAX / SPREAD_WAIT_S / CHASE_EVERY_S / CLOSE_WAIT_S must be above 0, CHASE_TRIES a whole number from 0, "
-                         "and EXIT_SETTLE_TRIES a whole number from 1")
-    if str(ENGINE.get("strategyname")) != "LimitOrder":
-        raise ValueError("this is the US script: ENGINE['strategyname'] must be 'LimitOrder'. It prices and chases every order and "
-                         "closes with a new portfolio instead of a squareup, none of which CrossOrder supports (india/23 is the "
-                         "CrossOrder twin of this strategy)")
     for name, cfg in UNDERLYINGS.items():
         if not (cfg.get("QTY", 0) >= 1 and cfg.get("SHORT_OFF") is not None and cfg.get("LONG_OFF") is not None
                 and cfg["SHORT_OFF"] > cfg["LONG_OFF"]):
@@ -339,9 +320,10 @@ def run_dipbounce_put_us():
     filled = {}                                                    # pf -> the REAL net filled quantity, from orders_trade
     pf_side = {}                                                   # pf -> the side that OPENS exposure on it (2 a short PE, 1 a long PE), so closing fills SUBTRACT
     pf_token = {}                                                  # pf -> the token it trades: release() needs both, and the chase entry is gone by then
-    pf_ordered = {}                                                # pf -> the LOTS its order asked for: what note_fill() compares the fills against
+    pf_ordered = {}                                                # pf -> the LOTS its order asked for: check_order_lots() compares original_volume with it
     chase = {}                                                     # pf -> {token, side, qty, price, tries, kind, forced, last}: a resting LimitOrder being re-priced
-    pending_entry = {}                                             # name -> {legs, deadline}: the filters passed, waiting for BOTH legs' spreads before anything is sent
+    pending_entry = {}                                             # name -> {legs, deadline}: the filters passed, waiting for the LONG leg's spread before anything is sent
+    pending_short = {}                                             # name -> {qty, deadline}: the long leg has FILLED, waiting for the short leg's spread (then forced)
     pending_exit = {}                                              # name -> {why, deadline}: an exit fired, waiting for both spreads (then forced)
     last_fail = {}                                                 # underlying name -> when its last entry attempt failed (FAIL_COOLDOWN_S)
     trade_listener = [None]                                        # [handle] for orders_trade; None until it is up
@@ -557,7 +539,7 @@ def run_dipbounce_put_us():
 
         0 when it is NOT KNOWN, which is a real possibility: a contract file without a LotSize column leaves `lot` NaN for every row.
         0 rather than 1 on purpose -- 1 would silently claim "lots and units are the same number", which is the dangerous direction,
-        and note_fill() needs to be able to tell "no lot size" from "lot size 1"."""
+        and a cash figure worked out with a lot size of 1 would be silently wrong by the real multiplier."""
         token = int(token)
         if not _lots:
             try:
@@ -568,78 +550,52 @@ def run_dipbounce_put_us():
                 _lot_src[0] = f"master ({known} of {len(_lots)} option rows have a LotSize)"
                 if not known:
                     print(f"{STRATEGY}: the master has NO LotSize for any option (the contract file has no such column). The lot size "
-                          f"is then taken from the fills themselves -- see the FILL_QTY_UNIT note at startup.")
+                          f"cannot be shown in cash; the point figures are unaffected.")
             except Exception as e:
                 _lots[0] = 0                                        # so this is not retried on every call
                 _lot_src[0] = f"unavailable ({e})"
                 print(f"{STRATEGY}: the lot sizes could not be read from the master ({e}); they are taken from the fills instead")
         return _lots.get(token, 0)
 
-    _unit = [FILL_QTY_UNIT]                                        # "auto" until the first fill settles it, then "lots" or "units"
-    _unit_lot = [0]                                                # the divisor to use when _unit[0] == "units"
-    _unit_said = []
-    _unsafe = []                                                   # non-empty once the fills are proven to be in units that cannot be
-                                                                   # converted to lots: no exit may be sized from them at all
+    fill_val = {}                                                  # pf -> [sum(qty * raw fill_price), sum(qty)] over OPENING fills only
 
-    def note_fill(pf, token):
-        """Work out, ONCE and from the fills themselves, whether the engine reports fill_quantity in LOTS or in UNITS (lots x lot size).
+    def avg_fill(pf, token):
+        """The quantity-weighted average price a leg's OPENING fills REALLY went through at, from orders_trade's own `fill_price`.
 
-        QTY is sent in lots and every exit is sized from the fills, so reading them in the wrong unit scales the closing order by the
-        lot size. On a FULL fill the clamp in leg_open_qty() hides the mistake, but on a PARTIAL fill it does not: 1 of 2 lots filled
-        and reported as 100 units reads as "100 lots", clamps to 2, and sends a 2-lot close against a 1-lot position -- the extra lot
-        OPENS a short the other way. So this is inferred, and the inference does NOT rely on the master knowing the lot size:
-
-            A fill can never exceed what was ORDERED, in whatever unit. So `filled > ordered` PROVES the engine means units.
-
-        The divisor is then the master's lot size if it has one; if it does not, it can be taken from the ratio ONLY when exactly one
-        lot was ordered, because a PARTIAL fill makes the ratio a lower bound rather than the lot size (1 of 2 lots filled as 100 units
-        gives 100/2 = 50, not 100). When neither is available the sizing is left unresolved and said so, loudly: the clamp still stops
-        an exit over-sending, but a partial fill cannot be sized correctly and is better left to the console.
-
-        `filled <= ordered` is consistent with lots and is taken as lots. It could in principle be units with a partial fill, but only
-        when the lots ordered are at least the lot size -- which QTY = 1 never is."""
-        if _unit[0] != "auto":
-            return
-        raw, ordered = filled.get(pf, 0), pf_ordered.get(pf, 0)
-        if raw <= 0 or ordered <= 0:
-            return
-        if raw <= ordered:
-            _unit[0] = "lots"
-            print(f"{STRATEGY}: orders_trade reports fill_quantity in LOTS -- PF {pf} shows {raw} against {ordered} lot(s) ordered. "
-                  f"Set FILL_QTY_UNIT = \"lots\" in params.ini to declare it and skip this.")
-            return
-        lot = lot_of(token)                                        # certainly units: a fill cannot exceed what was ordered
-        how = "the master's LotSize"
-        if lot <= 1:
-            if ordered == 1:
-                lot, how = raw, "the ratio of this fill to the single lot ordered (the master has no LotSize)"
-            else:
-                _unsafe.append(True)                               # proven units, unknown lot size, more than one lot: NOT sizeable
-                print(f"{STRATEGY}: orders_trade reports fill_quantity in UNITS (PF {pf} shows {raw} against {ordered} lot(s) ordered), "
-                      f"but the lot size is NOT KNOWN -- the master has no LotSize and {ordered} lots were ordered, so the ratio is a "
-                      f"lower bound, not the lot size. NO EXIT WILL BE SENT: a partial fill cannot be sized, and the clamp would close "
-                      f"{ordered} lots against however many really filled, which OPENS the opposite position. Close from the console, "
-                      f"then set FILL_QTY_UNIT = \"units\" and give the contract file a LotSize column.")
-                return                                             # stays "auto"; leave() refuses while _unsafe
-        _unit[0], _unit_lot[0] = "units", int(lot)
-        print(f"{STRATEGY}: orders_trade reports fill_quantity in UNITS -- PF {pf} shows {raw} against {ordered} lot(s) ordered. "
-              f"Dividing by a lot size of {lot}, from {how}. Every exit is sized in lots from now on. Set FILL_QTY_UNIT = \"units\" "
-              f"in params.ini to declare it and skip this.")
+        This matters more here than on the India side: a LimitOrder RESTS and is CHASED, so one leg can fill several times at several
+        re-priced levels, and the price we sent is only where the order started. The credit that every %-of-credit exit is measured
+        against has to be the real one. Raw in the table, so the contract's divisor is applied. None until something has filled."""
+        v = fill_val.get(pf)
+        if not v or v[1] <= 0:
+            return None
+        div = divisor_of(token)
+        return (v[0] / v[1]) / div if div else None
 
     def lots_filled(pf, token):
-        """orders_trade's fill count for a portfolio, AS LOTS -- the unit QTY is sent in, so the unit every exit must be sized in."""
-        raw = filled.get(pf, 0)
-        if _unit[0] != "units":
-            return raw                                             # "lots", or "auto" not yet resolved (the clamp covers a full fill)
-        lot = _unit_lot[0] or lot_of(token)
-        if lot <= 1:
-            if not _unit_said:                                     # declared "units" but nothing knows the lot size: say so once
-                _unit_said.append(True)
-                print(f"{STRATEGY}: FILL_QTY_UNIT is \"units\" but no lot size is known for token {token} ({_lot_src[0]}), so the fills "
-                      f"cannot be converted to lots. Exits fall back to the raw count, which the clamp holds to the lots ordered -- "
-                      f"correct for a full fill, WRONG for a partial one. Add a LotSize column to the contract file.")
-            return raw
-        return int(raw // lot)
+        """A portfolio's confirmed fills. THE US ENGINE REPORTS fill_quantity IN LOTS -- the same unit QTY is sent in -- so there is
+        nothing to convert, and this is the identity. It stays a named function because every caller means "in lots", and because the
+        India side is the OTHER WAY ROUND: its engine converts the lot count into exchange quantity, so india/19, 23 and 25 must
+        divide by the lot size. Do not copy that here, and do not copy this there.
+
+        check_order_lots() watches `original_volume` on every fill and says so loudly if that convention ever stops holding."""
+        return filled.get(pf, 0)
+
+    _said_lots = set()
+
+    def check_order_lots(pf, ovol):
+        """`original_volume` is the order AS THE EXCHANGE SAW IT. We send QTY in LOTS and read fills as lots, so the two must agree.
+        One line per portfolio, and only when they do NOT -- silence means the convention holds."""
+        o, want = int(ovol or 0), pf_ordered.get(pf, 0)
+        if pf in _said_lots or o <= 0 or want <= 0:
+            return
+        _said_lots.add(pf)
+        if o != want:
+            lot = lot_of(pf_token.get(pf, 0))
+            print(f"{STRATEGY}: *** PF {pf} original_volume {o} but {want} lot(s) were ordered"
+                  + (f" (lot size {lot}; {want} x {lot} = {want * lot})" if lot > 1 else "")
+                  + ". This engine is NOT reporting in lots after all, so every exit sized from fills is wrong by that factor. "
+                    "Stop and check before trading further. ***")
+
 
     def best_price(token, order_side):
         b, a = best.get(token, (0, 0))
@@ -706,6 +662,19 @@ def run_dipbounce_put_us():
         return next_slot[token]
 
     def legs(pos):
+        """Both legs, for inspection and accounting -- the order does not matter to any caller of this."""
+        return (("short", pos["short"]), ("long", pos["long"]))
+
+    def legs_in_close_order(pos):
+        """Both legs in the order their CLOSING orders must go on the wire: BUY BACK the short PE first, then sell the long.
+
+        The two sends are fired back to back without waiting for the first one's ack, so if the second never lands whatever the first
+        one did is what is left on the book. Selling the long leg first and then failing to buy the short back would leave a NAKED
+        SHORT PUT; doing it this way, the worst case is a long put that is still held -- a small defined debit.
+
+        The ENTRY has no equivalent, and deliberately so: it does not send the two legs together at all. fire_entry() buys the long
+        and stops, and the short is only sold once the long's fills are CONFIRMED (long_leg_filled -> fire_short), so there is never a
+        moment when this strategy is short an option without already holding its cover."""
         return (("short", pos["short"]), ("long", pos["long"]))
 
     def exit_reason(pos, move):
@@ -784,21 +753,34 @@ def run_dipbounce_put_us():
         print(f"{name}: {why}, no trade this signal")
 
     def entry_spreads_ok(p):
-        """Both legs tight enough to send: the SHORT PE is sold (side 2, measured against the bid) and the LONG PE bought (side 1,
-        against the ask). A credit spread sent on one tight leg and one wide one gives the edge straight back, so BOTH must pass."""
-        return spread_ok(p["legs"]["short_token"], 2) and spread_ok(p["legs"]["long_token"], 1)
+        """Tight enough to send the FIRST leg -- the LONG PE, bought (side 1, so against the ask).
+
+        The short leg's own spread is NOT checked here. It cannot be: the short is not sent until the long has FILLED, which is seconds
+        away and at a spread nobody can see yet. It gets its own gate in pump_pending() when its turn comes."""
+        return spread_ok(p["legs"]["long_token"], 1)
 
     def fire_entry(name):
-        """Both legs' spreads tightened: send the real orders now -- the short PE SOLD, the long PE BOUGHT, so the spread is opened for
-        a CREDIT. Each leg is its own portfolio and its own chase."""
+        """STAGE ONE of the entry: BUY the long PE, and nothing else.
+
+        The spread is legged in deliberately, long leg first, and the short is not sent until the long's fills are CONFIRMED by
+        orders_trade (long_leg_filled -> fire_short). The whole point is that there is never a moment when this strategy is short an
+        option without already holding the one that caps the loss:
+
+            stage 1   BUY the long PE. Worst case if it never fills: nothing is open at all, the order is cancelled.
+            stage 2   once it has FILLED, SELL the short PE, sized to what the long really filled. Worst case if THIS never fills:
+                      a long put -- a small defined debit, and the script closes it.
+
+        What it costs: the credit is not locked in at the signal. The short goes out seconds later, at whatever it is worth then, so
+        the credit taken can differ from the one the signal saw, and a sharp bounce in between can shrink it. fire_short() re-checks
+        that it is still a credit at all and unwinds the long rather than sell into a debit."""
         p = pending_entry.pop(name, None)
         if p is None:
             return
         legs_ = p["legs"]
         short_token, long_token = legs_["short_token"], legs_["long_token"]
-        if len(live) + 2 > MAX_PORTFOLIOS:
-            if not at_limit_said:
-                at_limit_said.append(True)
+        if len(live) + 2 > MAX_PORTFOLIOS:                         # room for BOTH legs is required up front, even though only one is
+            if not at_limit_said:                                  # sent now: legging in and then finding no slot for the short is the
+                at_limit_said.append(True)                         # one outcome worse than not trading
                 print(f"{STRATEGY}: {len(live)} portfolios held (MAX_PORTFOLIOS {MAX_PORTFOLIOS}); no new entry until an exit has been "
                       f"unsubscribed")
             count("at the portfolio limit")
@@ -818,51 +800,112 @@ def run_dipbounce_put_us():
             print(f"{name}: the spread is quoted at a DEBIT ({credit:+.2f}): the short strike is not above the long one in price, no trade")
             untrack_tokens(short_token, long_token)
             return
-        a_short = pf_assign(STRATEGY, short_token, short_token, name=f"{name} short PE", slot=slot_of(short_token))
-        if not a_short:
-            untrack_tokens(short_token, long_token)
-            return
         a_long = pf_assign(STRATEGY, long_token, long_token, name=f"{name} long PE", slot=slot_of(long_token))
         if not a_long:
-            live.discard(a_short["pf"])
             untrack_tokens(short_token, long_token)
             return
-        next_slot[short_token] += 1
         next_slot[long_token] += 1
         st = state[name]
         qty = st["qty"]
-        pos = {"state": "entering", "credit": credit, "spot": p["spot"],
+        pos = {"state": "legging", "credit": None, "quoted_credit": credit, "spot": p["spot"],
                "short_strike": legs_["short_strike"], "long_strike": legs_["long_strike"],
                "width": legs_["short_strike"] - legs_["long_strike"],
-               "trailing": False, "peak": None, "roll": False,
-               "short": {"token": short_token, "pf": a_short["pf"], "side": 2, "qty": qty, "ordered": qty, "entry": short_px,
-                         "closed": 0, "ok": None, "done": False, "exit_pf": None, "exit_qty": 0},
+               "trailing": False, "peak": None, "roll": False, "roll_was": bool(p.get("roll")),
+               # the short leg has NO portfolio yet: it is assigned in fire_short(), once the long has filled
+               "short": {"token": short_token, "pf": None, "side": 2, "qty": qty, "ordered": qty, "entry": None,
+                         "closed": 0, "ok": None, "done": False, "sent": False, "exit_pf": None, "exit_qty": 0},
                "long": {"token": long_token, "pf": a_long["pf"], "side": 1, "qty": qty, "ordered": qty, "entry": long_px,
-                        "closed": 0, "ok": None, "done": False, "exit_pf": None, "exit_qty": 0}}
+                        "closed": 0, "ok": None, "done": False, "sent": True, "exit_pf": None, "exit_qty": 0}}
         st["position"] = pos
         is_roll = bool(p.get("roll"))
         if not is_roll:
             day_now()["entries"] += 1                              # a ROLL is the same trade following the index down: it is capped by
                                                                    # MAX_ROLLS_PER_DAY, not by MAX_ENTRIES_PER_DAY, and must not consume
                                                                    # an entry (reenter() has already counted it as a roll)
-        for which, leg in legs(pos):
-            pf, tok, side = leg["pf"], leg["token"], leg["side"]
-            live.add(pf)
-            pf_side[pf], pf_token[pf], pf_ordered[pf] = side, tok, qty
-            price = best_price(tok, side)
-            chase[pf] = {"token": tok, "side": side, "qty": qty, "price": price, "tries": 0, "kind": "entry",
-                         "last": time.time(), "forced": False}
-            send_place(pf, tok, side, qty, price).add_done_callback(
-                lambda f, n=name, w=which: settled_entry(n, w, f))
+        leg = pos["long"]
+        pf = leg["pf"]
+        live.add(pf)
+        pf_side[pf], pf_token[pf], pf_ordered[pf] = 1, long_token, qty
+        price = best_price(long_token, 1)
+        chase[pf] = {"token": long_token, "side": 1, "qty": qty, "price": price, "tries": 0, "kind": "entry",
+                     "last": time.time(), "forced": False}
         d = day_now()
         which_one = (f"roll {d['rolls']}{'' if MAX_ROLLS_PER_DAY is None else ' of ' + str(MAX_ROLLS_PER_DAY)}"
                      if is_roll else f"entry {d['entries']} of {MAX_ENTRIES_PER_DAY}")
-        lot = lot_of(short_token)                                  # the multiplier: points x lot size x lots is the real cash
-        print(f"{name}: SELL {qty} lot(s) {legs_['short_strike']:g} PE at {short_px:g} (PF {a_short['pf']}), BUY {qty} lot(s) "
-              f"{legs_['long_strike']:g} PE at {long_px:g} (PF {a_long['pf']}) -- net CREDIT {credit:+.2f} on a {pos['width']:g} pt "
-              f"width, so the worst case is {pos['width'] - credit:.2f} pts "
-              f"= {(pos['width'] - credit) * lot * qty:,.0f} at a lot size of {lot}; "
-              f"Synthetic {pos['spot']:.0f}, {which_one} today")
+        lot = lot_of(short_token)
+        print(f"{name}: leg 1 of 2 -- BUY {qty} lot(s) {legs_['long_strike']:g} PE at {long_px:g} on PF {pf}. The "
+              f"{legs_['short_strike']:g} PE is SOLD only once this has FILLED. Quoted net credit {credit:+.2f} on a "
+              f"{pos['width']:g} pt width (worst case {pos['width'] - credit:.2f} pts"
+              + (f" = {(pos['width'] - credit) * lot * qty:,.0f} at a lot size of {lot}" if lot > 1 else "")
+              + f"); Synthetic {pos['spot']:.0f}, {which_one} today")
+        send_place(pf, long_token, 1, qty, price).add_done_callback(
+            lambda f, n=name: settled_entry(n, "long", f))
+
+    def long_leg_filled(name):
+        """STAGE TWO is armed: the long PE's fills are confirmed, so the short PE may now be sold. Called from on_trade (and from
+        release_entry when a part fill is settled). The short is sized to what the long REALLY filled, never to what was ordered, so
+        the two legs always match and the short can never be the larger of the two."""
+        pos = state[name]["position"]
+        if pos is None or pos["short"]["sent"] or pos["state"] != "legging":
+            return
+        if name in pending_short:
+            return
+        got = lots_filled(pos["long"]["pf"], pos["long"]["token"])
+        if got <= 0:
+            return
+        pos["long"]["qty"] = got                                   # the long's real size is now the size of the whole spread
+        pos["short"]["qty"] = got
+        pending_short[name] = {"qty": got, "deadline": time.time() + SPREAD_WAIT_S}
+        print(f"{name}: the long {pos['long_strike']:g} PE has filled {got} lot(s); now selling the {pos['short_strike']:g} PE against "
+              f"it (waiting up to {SPREAD_WAIT_S}s for its spread, then forced)")
+        pump_pending()                                             # do not wait for the next tick to start stage two
+
+    def fire_short(name, forced=False):
+        """STAGE TWO: SELL the short PE against a long leg that is already filled and held.
+
+        It is FORCED at its deadline rather than dropped: a long put on its own is not the position the signal asked for, and on DTE 0
+        it only decays. Completing the structure at a slightly worse price is cheaper than holding half of it. The one thing that stops
+        the sale is the spread having inverted -- selling into a debit would be a guaranteed loss, so the long is unwound instead."""
+        p = pending_short.pop(name, None)
+        if p is None:
+            return
+        pos = state[name]["position"]
+        if pos is None or pos["short"]["sent"]:
+            return
+        leg, long_leg = pos["short"], pos["long"]
+        qty = p["qty"]
+        short_px, long_px = last_px.get(leg["token"]), last_px.get(long_leg["token"])
+        if short_px and long_px and short_px - long_px <= 0:       # the spread inverted while the long was filling
+            count("short refused (spread inverted)")
+            print(f"{name}: the {pos['short_strike']:g} PE is now worth no more than the long one ({short_px:g} vs {long_px:g}): "
+                  f"selling it would open the spread for a DEBIT. The short is NOT sent and the long leg is closed instead.")
+            pos["state"] = "open"                                  # so leave() acts on it; the short is marked done (never sent)
+            leg["done"] = True
+            leave(name, "the spread inverted before the short leg could be sold", urgent=True)
+            return
+        a = pf_assign(STRATEGY, leg["token"], leg["token"], name=f"{name} short PE", slot=slot_of(leg["token"]))
+        if not a:                                                  # no portfolio for the short: the long is held alone, so unwind it
+            print(f"{name}: no portfolio could be assigned for the short leg; the long leg is closed rather than held alone")
+            pos["state"] = "open"
+            leg["done"] = True
+            leave(name, "no portfolio for the short leg", urgent=True)
+            return
+        next_slot[leg["token"]] += 1
+        pf = a["pf"]
+        leg["pf"], leg["sent"], leg["ordered"] = pf, True, qty
+        leg["entry"] = short_px
+        pos["credit"] = (short_px - long_leg["entry"]) if short_px and long_leg["entry"] else pos["quoted_credit"]
+        live.add(pf)
+        pf_side[pf], pf_token[pf], pf_ordered[pf] = 2, leg["token"], qty
+        price = best_price(leg["token"], 2)
+        chase[pf] = {"token": leg["token"], "side": 2, "qty": qty, "price": price, "tries": 0, "kind": "entry",
+                     "last": time.time(), "forced": bool(forced)}
+        print(f"{name}: leg 2 of 2 -- SELL {qty} lot(s) {pos['short_strike']:g} PE at {price} on PF {pf}"
+              f"{' (forced, its spread never tightened)' if forced else ''}; net CREDIT "
+              + (f"{pos['credit']:+.2f}" if pos["credit"] is not None else "not yet known")
+              + f" against the long filled at {long_leg['entry']:g}")
+        send_place(pf, leg["token"], 2, qty, price).add_done_callback(
+            lambda f, n=name: settled_entry(n, "short", f))
 
     def settled_entry(name, which, future):
         """One entry leg's own pf answered (called from the NATS thread). An ack only says the order is WORKING."""
@@ -879,20 +922,20 @@ def run_dipbounce_put_us():
         if ok:
             later(release_entry, name, which, leg["pf"], leg["token"], leg["qty"], 1)
             if pos["short"]["ok"] and pos["long"]["ok"]:
-                pos["state"] = "open"
+                pos["state"] = "open"                              # both legs are working: the VT exit and the roll may act from here
             return
         print(f"{name}: {which} leg entry FAILED ({why})")
         live.discard(leg["pf"])
         chase.pop(leg["pf"], None)
         last_fail[name] = time.time()
-        other = pos["long" if which == "short" else "short"]
-        if other["ok"]:
-            pos["state"] = "open"                                  # so leave() will act on it
-            leave(name, f"the {which} leg's entry failed -- the remaining leg is NAKED and is closed at once", urgent=True)
-        elif other["ok"] is False:
-            state[name]["position"] = None                         # both legs refused: nothing is open
+        if which == "long":
+            state[name]["position"] = None                          # the LONG is stage one: nothing else was sent, so nothing is open
+            pending_short.pop(name, None)                           # and nothing can be naked -- this is exactly why it goes first
             untrack_legs(pos)
-        # other["ok"] is None: its own callback has not come yet, and will take this same branch
+            return
+        pos["state"] = "open"                                       # the SHORT was refused while the long is already FILLED and held:
+        leg["done"] = True                                          # a lone long put. Not naked, but not the trade either -- close it.
+        leave(name, "the short leg's entry was refused; the long leg is held alone and is closed", urgent=True)
 
     def release_entry(name, which, pf, token, qty, attempt=1):
         """An ENTRY portfolio, UNSUB_AFTER_S after its ack. An unsubscribe destroys the plugin instance and any order still working with
@@ -919,28 +962,65 @@ def run_dipbounce_put_us():
         other = pos["long" if which == "short" else "short"]
         if got <= 0:
             print(f"{name}: {which} entry PF {pf} never filled after {EXIT_SETTLE_TRIES} waits; cancelled")
-            if lots_filled(other["pf"], other["token"]) > 0:
-                leave(name, f"the {which} leg never filled -- the {('long' if which == 'short' else 'short')} leg is NAKED and is "
-                            f"closed at once", urgent=True)
-            else:
-                state[name]["position"] = None
+            if which == "long":
+                state[name]["position"] = None                      # stage one never filled, so the short was never sent: nothing open
+                pending_short.pop(name, None)
                 untrack_legs(pos)
                 last_fail[name] = time.time()
+            else:
+                pos["short"]["done"] = True                         # the short never filled; the long alone is held, so close it
+                pos["state"] = "open"
+                leave(name, "the short leg never filled; the long leg is held alone and is closed", urgent=True)
             return
         pos[which]["qty"] = got                                    # a part fill IS the leg: its exit closes exactly this
         print(f"{name}: {which} entry PF {pf} filled {got} of {qty} lot(s) after {EXIT_SETTLE_TRIES} waits; the rest is cancelled")
-        if got != lots_filled(other["pf"], other["token"]):
-            print(f"{name}: WARNING -- the legs are NOT the same size (short {lots_filled(pos['short']['pf'], pos['short']['token'])}, "
-                  f"long {lots_filled(pos['long']['pf'], pos['long']['token'])} lot(s)). An unmatched short PE is a NAKED short put: "
-                  f"closing the whole spread now.")
+        if which == "long" and not pos["short"]["sent"]:
+            long_leg_filled(name)                                  # a settled PART fill of the long still arms the short, sized to it
+            return
+        other_got = lots_filled(other["pf"], other["token"]) if other["pf"] is not None else 0
+        if got != other_got:
+            print(f"{name}: WARNING -- the legs are NOT the same size (short "
+                  f"{lots_filled(pos['short']['pf'], pos['short']['token']) if pos['short']['pf'] is not None else 0}, long "
+                  f"{lots_filled(pos['long']['pf'], pos['long']['token'])} lot(s)). A short PE larger than its long is a NAKED short "
+                  f"put on the difference: closing the whole spread now.")
             leave(name, "the legs did not fill to the same size", urgent=True)
+
+    def settle_entry(name):
+        """Both legs are confirmed filled: replace the prices the orders STARTED at with the prices they actually went through at, and
+        with them the CREDIT every %-of-credit exit is measured against. Printed once, beside the quoted credit.
+
+        A chased LimitOrder can end up well away from where it was first sent, so this is not a rounding correction."""
+        pos = state[name]["position"]
+        if pos is None or pos.get("settled"):
+            return
+        s_px = avg_fill(pos["short"]["pf"], pos["short"]["token"]) if pos["short"]["pf"] is not None else None
+        l_px = avg_fill(pos["long"]["pf"], pos["long"]["token"])
+        if not s_px or not l_px:
+            return
+        pos["settled"] = True
+        was = pos.get("credit") or pos.get("quoted_credit")
+        pos["short"]["entry"], pos["long"]["entry"] = s_px, l_px
+        pos["credit"] = s_px - l_px
+        slip = (pos["credit"] - was) if was else None
+        lot = lot_of(pos["short"]["token"]) or 1
+        print(f"{name}: both legs filled -- sold {pos['short_strike']:g} at {s_px:.2f}, bought {pos['long_strike']:g} at "
+              f"{l_px:.2f}, so the REAL credit is {pos['credit']:+.2f}"
+              + (f" (quoted {was:+.2f}, {slip:+.2f} of legging-in and chase slip)" if slip is not None else "")
+              + f". Worst case {pos['width'] - pos['credit']:.2f} pts"
+              + (f" = {(pos['width'] - pos['credit']) * lot * pos['short']['qty']:,.0f}" if lot > 1 else "")
+              + ". Every %-of-credit exit is measured against the real credit from here.")
+        if pos["credit"] <= 0:
+            print(f"{name}: WARNING -- the spread actually opened for a DEBIT ({pos['credit']:+.2f}). Defined risk either way, but "
+                  f"there is no credit to decay: consider dipput_us_exit_all().")
 
     # ---- exit: a NEW portfolio per leg, opposite side, spread-gated then forced -------------------------------------------------------
     def leg_open_qty(leg):
         """What of this leg is really open, IN LOTS: its entry's own confirmed fills, less whatever an earlier exit of it already closed.
-        CLAMPED to the lots that were actually ordered. The clamp is the safety net under FILL_QTY_UNIT: if that setting is wrong in the
-        dangerous direction the closing order would otherwise be the lot size times too big, and on a short put spread an over-sized
-        close does not flatten the position, it OPENS the opposite one. It can never ask for more than was sent."""
+        CLAMPED to the lots that were actually ordered -- a close can never ask for more than was sent. On a short put spread an
+        over-sized close does not flatten the position, it OPENS the opposite one, so the bound is worth keeping even though fills
+        and orders are in the same unit here and the arithmetic should not be able to exceed it."""
+        if leg["pf"] is None:                                      # never sent (the short leg, before the long has filled): nothing open
+            return 0
         got = lots_filled(leg["pf"], leg["token"]) - leg.get("closed", 0)
         return max(0, min(got, leg["ordered"] - leg.get("closed", 0)))
 
@@ -948,17 +1028,16 @@ def run_dipbounce_put_us():
         """Arm the spread-gated exit of BOTH legs. `urgent` fires them immediately, without waiting for the spread: that is for a leg
         left naked, where waiting is the bigger risk."""
         pos = state[name]["position"]
-        if pos is None or pos["state"] not in ("open", "entering"):
+        if pos is None or pos["state"] not in ("open", "entering", "legging"):
             return
         if name in pending_exit:
             return
-        if _unsafe:                                                # the fills cannot be converted to lots: sending a close sized from
-            count("exit refused (fill quantities not sizeable)")   # them could OPEN the opposite position. Leave it to the operator.
-            print(f"{name}: {why} -- but NO EXIT IS SENT: the fill quantities cannot be converted to lots (see the FILL_QTY_UNIT "
-                  f"message above), so a close sized from them is not safe. The position is STILL OPEN: close it from the console.")
-            return
+        pending_short.pop(name, None)                              # whatever happens now, the short leg is not going out any more
         bad = False
         for which, leg in legs(pos):
+            if leg["pf"] is None:                                  # never sent: the short leg, when the long has not filled yet
+                leg["done"] = True
+                continue
             st_pf = pf_state(leg["pf"])
             if st_pf is not None and st_pf.squared:                # the operator closed it from the console: the engine is already flat
                 print(f"{name}: {why}, but {which} PF {leg['pf']} was squared up by {st_pf.by}; that leg is dropped, no exit sent for it")
@@ -979,15 +1058,18 @@ def run_dipbounce_put_us():
                 reenter(name)
             return
         pos["state"] = "exiting"
+        credit = pos.get("credit")                                 # None while only the long leg is held: there is no credit to speak of
         if STOP_DAY_ON_PROFIT and not pos.get("roll") and not why.startswith("stop-loss"):
             now_val = spread_value(pos)
-            if now_val is not None and pos["credit"] and pos["credit"] - now_val > 0:
+            if now_val is not None and credit and credit - now_val > 0:
                 day_now()["won"] = True                            # closed green: no further entry today
                 print(f"{STRATEGY}: {name} closed in profit -- no more entries today (STOP_DAY_ON_PROFIT)")
         now_val = spread_value(pos)
         shown = "unknown" if now_val is None else f"{now_val:+.2f}"
-        pnl = "unknown" if now_val is None else f"{pos['credit'] - now_val:+.2f}"
-        print(f"{name}: {why}, closing (credit {pos['credit']:+.2f}, worth {shown} now, so {pnl} pts)")
+        pnl = "unknown" if (now_val is None or not credit) else f"{credit - now_val:+.2f}"
+        print(f"{name}: {why}, closing ("
+              + ("no credit taken -- only the long leg is held" if not credit else f"credit {credit:+.2f}")
+              + f", worth {shown} now, so {pnl} pts)")
         deadline = time.time() + (0.0 if urgent else SPREAD_WAIT_S)
         pending_exit[name] = {"why": why, "deadline": deadline, "urgent": bool(urgent)}
         if urgent:
@@ -1006,7 +1088,7 @@ def run_dipbounce_put_us():
         if pos is None:
             pending_exit.pop(name, None)
             return
-        for which, leg in legs(pos):
+        for which, leg in legs_in_close_order(pos):                 # the SHORT PE is bought back FIRST: see legs_in_close_order
             if leg["done"] or leg["exit_pf"] is not None:
                 continue
             qty = leg_open_qty(leg)
@@ -1169,13 +1251,18 @@ def run_dipbounce_put_us():
         """One pass of what the tick listener does: fire a pending entry once BOTH spreads are good (drop it at its deadline), fire a
         pending exit the same way but FORCE it at its deadline, and re-price whatever is already chasing. close_out() calls this itself
         so that a close-out never waits on the next tick to arrive."""
-        for name, p in list(pending_entry.items()):
+        for name, p in list(pending_entry.items()):                # stage 1: the LONG leg, dropped if its spread never tightens
             if not (in_window() and algo_sending(STRATEGY)):
                 drop_entry(name, "the window closed or sending went OFF while waiting for the spread")
             elif entry_spreads_ok(p):
                 fire_entry(name)
             elif time.time() >= p["deadline"]:
-                drop_entry(name, "entry spreads never both tightened")
+                drop_entry(name, "the long leg's spread never tightened")
+        for name, p in list(pending_short.items()):                # stage 2: the SHORT leg against a long that is already FILLED and
+            if spread_ok(state[name]["position"]["short"]["token"], 2) if state[name]["position"] else False:    # held, so it is FORCED
+                fire_short(name)                                   # at its deadline rather than dropped -- half a spread is not the
+            elif time.time() >= p["deadline"]:                     # position the signal asked for, and on DTE 0 a lone long put decays
+                fire_short(name, forced=True)
         for name, px in list(pending_exit.items()):
             pos = state[name]["position"]
             if pos is None:
@@ -1266,30 +1353,41 @@ def run_dipbounce_put_us():
     def on_trade(update, is_replay):
         """orders_trade: its PF is wire-level (USER * PF_PER_USER + the book's pf), converted back before matching. Unlike india/23 this
         is NOT display only: every exit is sized from `filled`, so these numbers decide what is sent."""
-        ch = update.added(["PF", "buy_sell", "fill_quantity"])
+        ch = update.added(["PF", "buy_sell", "fill_quantity", "fill_price", "original_volume"])
         if ch is None:
             return
-        for wire_pf, bs, qty in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"]):
+        for wire_pf, bs, qty, px, ovol in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"], ch["fill_price"],
+                                              ch["original_volume"]):
             pf = int(wire_pf) - USER * PF_PER_USER
             if pf not in pf_side:
                 continue
             q = int(qty)
             opens = pf_side[pf]                                     # fills are NETTED, not summed: a fill on the opening side adds, one
             filled[pf] = filled.get(pf, 0) + (q if int(bs) == opens else -q)             # on the other side (a squareup) takes away
+            if int(bs) == opens and q > 0 and float(px) > 0:        # OPENING fills only: a close must not move the entry price
+                v = fill_val.setdefault(pf, [0.0, 0])
+                v[0] += float(px) * q
+                v[1] += q
             tok = pf_token.get(pf)
             if tok is not None:
-                note_fill(pf, tok)                                  # settles lots-vs-units on the first fill, before anything is sized
+                check_order_lots(pf, ovol)                          # warns if the engine ever stops reporting in lots
             got = lots_filled(pf, tok) if tok is not None else filled[pf]                # LOTS: every qty below was ordered in lots
             c = chase.get(pf)                                       # the fills say this order is done, so stop chasing it HERE: chase_check
             if c is not None and got >= c["qty"] > 0:               # makes the same check, but only when the next tick reaches it -- and
                 chase.pop(pf, None)                                 # until then a cancel could hit an order that is already complete
-            for name, s in list(state.items()):                     # an exit that has now filled in full closes its leg AT ONCE, rather
-                pos = s["position"]                                 # than waiting out UNSUB_AFTER_S with the position still shown open
+            for name, s in list(state.items()):
+                pos = s["position"]
                 if pos is None:
                     continue
-                for which, leg in legs(pos):
-                    if leg["exit_pf"] == pf and got >= leg.get("exit_qty", 0) > 0:
-                        leg["closed"] = leg.get("closed", 0) + leg["exit_qty"]
+                if (pos["long"]["pf"] == pf and not pos["short"]["sent"]                  # STAGE TWO: the long leg's fills are in, so
+                        and got >= pos["long"]["ordered"] > 0):                           # the short may now be sold against it. THIS is
+                    long_leg_filled(name)                                                 # the whole reason the legs are sequential.
+                if (pos["short"]["pf"] == pf and pos["short"]["sent"]                      # both legs in: the REAL credit replaces the
+                        and got >= pos["short"]["ordered"] > 0):                           # one the chase started from
+                    settle_entry(name)
+                for which, leg in legs(pos):                         # an exit that has now filled in full closes its leg AT ONCE, rather
+                    if leg["exit_pf"] == pf and got >= leg.get("exit_qty", 0) > 0:        # than waiting out UNSUB_AFTER_S with the
+                        leg["closed"] = leg.get("closed", 0) + leg["exit_qty"]            # position still shown open
                         leg["done"], leg["exit_pf"] = True, None
                         legs_closed(name)
 
@@ -1356,7 +1454,8 @@ def run_dipbounce_put_us():
             if pos is None:
                 continue
             for _, leg in legs(pos):
-                busy.add(leg["pf"])
+                if leg["pf"] is not None:                          # the short leg has no portfolio until it is actually sent
+                    busy.add(leg["pf"])
                 if leg.get("exit_pf"):
                     busy.add(leg["exit_pf"])
         futures = []
@@ -1389,6 +1488,9 @@ def run_dipbounce_put_us():
 
         for name in list(pending_entry):
             drop_entry(name, f"{why}: the pending entry is dropped")
+        for name in list(pending_short):                           # a long leg filled but not yet sold against: do NOT complete the
+            pending_short.pop(name, None)                          # spread on the way out, just close what is held (leave() does it)
+            print(f"{name}: {why}: the short leg is not sold; the long leg that is already held is closed instead")
         if not open_names():
             return []
         print(f"{STRATEGY}: {why}: closing {len(open_names())} position(s) with limit orders (waiting up to {CLOSE_WAIT_S:g}s for the fills)")
@@ -1422,16 +1524,19 @@ def run_dipbounce_put_us():
         for name, s in state.items():
             pos = s["position"]
             if pos is not None:
+                credit = pos.get("credit")
                 now_val = spread_value(pos)
                 shown = float("nan") if now_val is None else now_val
-                move = (100.0 * (pos["credit"] - shown) / pos["credit"]) if pos["credit"] else float("nan")
-                got_s = lots_filled(pos["short"]["pf"], pos["short"]["token"])
+                move = (100.0 * (credit - shown) / credit) if credit else float("nan")
+                got_s = lots_filled(pos["short"]["pf"], pos["short"]["token"]) if pos["short"]["pf"] is not None else "-"
                 got_l = lots_filled(pos["long"]["pf"], pos["long"]["token"])
                 roll_at = pos["spot"] - ROLL_DROP if ROLL_DROP is not None else float("nan")
                 print(f"   {name:10} {pos['short']['qty']} lot(s), filled {got_s}/{got_l}  SELL {pos['short_strike']:g} PE / BUY "
-                      f"{pos['long_strike']:g} PE  credit {pos['credit']:+.2f} now {shown:+.2f} ({move:+.2f}%)  entered at Synthetic "
-                      f"{pos['spot']:.0f}, rolls below {roll_at:.0f}, out on VT >= {VT_OUT}  PF {pos['short']['pf']}/"
-                      f"{pos['long']['pf']}  {pos['state']}")
+                      f"{pos['long_strike']:g} PE  "
+                      + ("the long leg is held, the short is NOT sold yet" if not credit
+                         else f"credit {credit:+.2f} now {shown:+.2f} ({move:+.2f}%)")
+                      + f"  entered at Synthetic {pos['spot']:.0f}, rolls below {roll_at:.0f}, out on VT >= {VT_OUT}  PF "
+                      + f"{pos['short']['pf'] if pos['short']['pf'] is not None else '-'}/{pos['long']['pf']}  {pos['state']}")
             else:
                 def _f(x):
                     return "-" if x is None else f"{x:.2f}"
@@ -1451,23 +1556,15 @@ def run_dipbounce_put_us():
     except Exception as e:
         print(f"{STRATEGY}: the straddle_series backfill failed ({e}); today's open/range tracking starts from the first live point instead")
 
-    for name in state:                                             # say the lot size out loud: it is what FILL_QTY_UNIT turns on, and
-        try:                                                       # the one number that makes a mis-sized close expensive
+    for name in state:                                             # the lot size is needed only to show risk in CASH: QTY, the
+        try:                                                       # fills and every exit are all in LOTS on this engine
             tbl = strikes(name, expiry=0, type="PE", show=False)
             lot = lot_of(int(tbl.iloc[len(tbl) // 2]["token"])) if tbl is not None and len(tbl) else 0
         except Exception:
             lot = 0
-        if lot > 1:
-            print(f"{name}: lot size {lot}, from {_lot_src[0]}. QTY is sent in LOTS and every exit is sized from orders_trade's "
-                  f"fill_quantity, so the two must be in the same unit: FILL_QTY_UNIT is {FILL_QTY_UNIT!r}"
-                  + (", which is settled from the first fill and printed when it is" if FILL_QTY_UNIT == "auto" else ""))
-        elif lot == 1:
-            print(f"{name}: lot size 1, so lots and units are the same number and FILL_QTY_UNIT cannot matter here")
-        else:
-            print(f"{name}: the LOT SIZE IS NOT KNOWN ({_lot_src[0]}). Every exit is sized from orders_trade's fill_quantity while QTY "
-                  f"is sent in lots, so if this contract's lot size is not 1 the two are in different units. With QTY = 1 lot the first "
-                  f"fill settles it on its own (filled > ordered proves units, and the ratio is then the lot size); with more than one "
-                  f"lot it cannot, and exits will not be sized from fills. Add a LotSize column to the contract file.")
+        print(f"{name}: lot size {lot if lot else 'NOT KNOWN (' + _lot_src[0] + ')'}. QTY, orders_trade's fill_quantity and every "
+              f"exit are all in LOTS on this engine, so nothing is converted; the lot size only turns the point figures into cash"
+              + ("." if lot else ", which is all that is lost here."))
 
     tick_start()
     straddle_listener = watch("straddle_series", on_straddle, owner=STRATEGY)

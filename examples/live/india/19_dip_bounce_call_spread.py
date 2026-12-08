@@ -165,6 +165,7 @@ def run_dipbounce():
     TICK_EXITS = P["TICK_EXITS"]
     FEED_TABLE = P["FEED_TABLE"]
     FAIL_COOLDOWN_S = P["FAIL_COOLDOWN_S"]
+    LEG_FILL_WAIT_S = P["LEG_FILL_WAIT_S"]
     # ==========================================================================
 
     if not TICK_EXITS:
@@ -181,6 +182,9 @@ def run_dipbounce():
             and (TARGET_PCT is None or TARGET_PCT > 0)):
         raise ValueError("STOP_PCT must be above 0, EXIT_AT after the window opens, TRAIL_TRIGGER_PCT and TRAIL_DROP_PCT must both be None or both set "
                           "and above 0, and TARGET_PCT (if set) above 0")
+    if not (LEG_FILL_WAIT_S > 0):
+        raise ValueError("LEG_FILL_WAIT_S must be above 0: how long the long CE has to fill before the trade is given up on. The short "
+                          "CE is only sold once the long is CONFIRMED FILLED, so nothing is ever naked while this is waiting")
     for name, cfg in UNDERLYINGS.items():
         if not (cfg.get("QTY", 0) >= 1 and 1 <= cfg.get("OTM1_STEPS", 0) < cfg.get("OTM3_STEPS", 0)):
             raise ValueError(f"{name!r}: QTY must be at least 1 lot, and 0 < OTM1_STEPS < OTM3_STEPS (how many CE strikes out of the money each leg is)")
@@ -238,6 +242,50 @@ def run_dipbounce():
 
     state = {}                                                     # underlying name -> setup() dict, plus the live tracking fields below
     filled = {}                                                    # pf -> the REAL net filled quantity, from orders_trade, in the units the exchange reports
+
+    # ---- fills come back in QTY (units), NOT lots ---------------------------------------------------------------------
+    # The India engine reports orders_trade.fill_quantity in the EXCHANGE's quantity: one NIFTY lot fills as 65, not as 1.
+    # Orders are sent the other way round -- "QTY" is a LOT count. So anything that compares a fill with the lots ordered
+    # has to divide first, or a single filled lot of a multi-lot order already looks like the whole thing. That matters
+    # here because a confirmed fill on the long leg is what releases the short one: released early, the short would be
+    # sold in full against a long leg that is only partly filled, and the difference is a NAKED short option.
+    _lots = {}
+
+    def lot_of(token):
+        """The contract's lot size from the master's `lot` column (the contract file's LotSize). 0 when it is not known --
+        0 and not 1, because 1 would silently claim fills are already in lots, which is the wrong way to be wrong."""
+        token = int(token)
+        if not _lots:
+            try:
+                opt = current().master.opt                  # app.master IS the MasterData (app.py: self["master"].data)
+                _lots.update(zip(opt["Token"].astype("int64").tolist(),
+                                 [int(x) if x == x and x >= 1 else 0 for x in opt["lot"].tolist()]))
+                if not any(v > 0 for v in _lots.values()):
+                    print(f"{STRATEGY}: the master has no LotSize for any option, so fills cannot be converted to lots. "
+                          f"With 1 lot per trade that is harmless (any fill is a full fill); above 1 it is not.")
+            except Exception as e:
+                _lots[0] = 0
+                print(f"{STRATEGY}: the lot sizes could not be read from the master ({e})")
+        return _lots.get(token, 0)
+
+    def lots_filled(pf, token):
+        """A portfolio's confirmed fills AS LOTS -- the unit orders are sent in, so the only unit worth comparing."""
+        raw = filled.get(pf, 0)
+        lot = lot_of(token)
+        return raw if lot <= 1 else int(raw // lot)
+    fill_val = {}                                                  # pf -> [sum(qty * raw fill_price), sum(qty)] over OPENING fills only
+
+    def avg_fill(pf, token):
+        """The quantity-weighted average price a leg's OPENING fills REALLY went through at, in rupees, from orders_trade's own
+        `fill_price`. That is the execution price; feed_price() is only a last-trade guess taken BEFORE the order went out, and the
+        difference is a systematic bias in the denominator of every %-of-entry exit (measured on 130: 0.10 on a 44.65 credit).
+        Raw in the table, so the contract's divisor is applied here. None until something has filled."""
+        v = fill_val.get(pf)
+        if not v or v[1] <= 0:
+            return None
+        div = divisor_of(token)
+        return (v[0] / v[1]) / div if div else None
+
     pf_side = {}                                                   # pf -> the side that OPENED that leg (1 the long CE, 2 the short CE). Fills are NETTED against it,
                                                                    # so the closing fills of a squareup (ours, or an operator's) SUBTRACT instead of adding
     trade_listener = [None]                                        # [handle] for orders_trade; None until it is up (it may not be in the session yet)
@@ -466,13 +514,24 @@ def run_dipbounce():
 
     def feed_price(token):
         """A CE leg's current price straight from the live feed (fo_market_data), not candles: a one-off snapshot read, used only to get
-        the entry fill price at the moment a leg is sent (after that, on_tick keeps last_px current for the same token)."""
+        the entry fill price at the moment a leg is sent (after that, on_tick keeps last_px current for the same token).
+
+        A SNAPSHOT of a live table, so it must NEVER be called from inside a table listener. Deephaven refuses to snapshot a
+        refreshing table from its own update-processing thread and raises "Previous values requested or inconsistent"; `exec_ctx`
+        supplies the query context but does not make that legal. A listener that raises is then DROPPED, so the strategy would
+        silently stop seeing the table it depends on. Hence the guard: this returns None rather than raising, and the callers treat
+        None as "no price yet" and skip."""
         feed = current().tables.get(FEED_TABLE) or globals().get(FEED_TABLE)
         if feed is None:
             return None
-        from deephaven.pandas import to_pandas
-        with exec_ctx:
-            df = to_pandas(feed.where(f"token == {int(token)}").view(["ltp"]))
+        try:
+            from deephaven.pandas import to_pandas
+            with exec_ctx:
+                df = to_pandas(feed.where(f"token == {int(token)}").view(["ltp"]))
+        except Exception as e:
+            print(f"{STRATEGY}: the feed price of token {token} could not be read ({e!r}); treated as 'no price yet'. If this "
+                  f"says 'Previous values requested or inconsistent', something called feed_price from inside a listener thread.")
+            return None
         if df.empty:
             return None
         ltp = float(df["ltp"].iloc[-1])
@@ -513,14 +572,14 @@ def run_dipbounce():
             pos[f"{leg}_ok"] = ok
             if not ok:
                 print(f"{name}: {leg} leg entry FAILED ({why})")
-                other = "short" if leg == "long" else "long"
-                if pos.get(f"{other}_ok"):                          # the other leg went through: close it, nothing is left open
-                    leave(name, "the other leg's entry failed")
-                else:
-                    st["position"] = None
+                last_fail[name] = time.time()
+                if leg == "long":                                   # the LONG CE is leg 1: nothing was sold against it, so nothing can
+                    st["position"] = None                           # be naked and nothing is open. This is why it goes first.
                     live.discard(pos["pf_long"]); live.discard(pos["pf_short"])
                     untrack_legs(pos)
-                last_fail[name] = time.time()
+                else:                                               # the SHORT was refused while the long is already filled and held:
+                    pos["state"] = "open"                           # a lone long CE. Not naked, but not the trade -- close it.
+                    leave(name, "the short leg's entry was refused; the long leg is held alone and is closed")
             elif pos.get("long_ok") and pos.get("short_ok"):
                 pos["state"] = "open"
         elif ok:
@@ -538,8 +597,11 @@ def run_dipbounce():
             print(f"{name}: {leg} leg exit FAILED ({why}); the position is still open, it is tried again")
 
     def enter(name):
-        """Pick OTM1/OTM3 CE fresh off the current price (pick_legs), then send both legs. True when they were sent (not necessarily
-        filled yet); False when they were not (the limit, no strikes available right now, no portfolio numbers)."""
+        """LEG 1 of the entry: pick OTM1/OTM3 CE fresh off the current price (pick_legs) and BUY the long CE, and nothing else.
+
+        The short CE is sold only once the long one is CONFIRMED FILLED (on_trade -> send_short), so there is never a moment when this
+        strategy is short a call without already holding the one that caps the loss -- a naked short call's loss is unbounded. True
+        when leg 1 was sent (not necessarily filled); False when it was not (the limit, no strikes, no portfolio numbers)."""
         if len(live) + 2 > MAX_PORTFOLIOS:
             if not at_limit_said:
                 at_limit_said.append(True)
@@ -574,14 +636,76 @@ def run_dipbounce():
                                 "long_token": long_token, "short_token": short_token,
                                 "long_strike": legs["long_strike"], "short_strike": legs["short_strike"],
                                 "entry_long": entry_long, "entry_short": entry_short, "entry_net": entry_long - entry_short,
-                                "state": "entering", "trailing": False, "peak": None, "long_ok": None, "short_ok": None}
+                                "state": "entering", "trailing": False, "peak": None, "long_ok": None, "short_ok": None,
+                                "short_sent": False}
         pf_side[a_long["pf"]], pf_side[a_short["pf"]] = 1, 2       # so on_trade can net each leg's fills: the long CE is bought, the short CE sold
         tick_track((long_token, short_token), True)
         print(f"{name}: BUY {s['qty']} lot(s) {legs['long_strike']:g} CE at {entry_long:g}, SELL {s['qty']} lot(s) {legs['short_strike']:g} CE "
               f"at {entry_short:g} (net debit {pos['entry_net']:+.2f}), PF {a_long['pf']}/{a_short['pf']}")
         send_leg(a_long["pf"], long_token, 1, s["qty"]).add_done_callback(lambda f: settled(name, "long", "enter", f))
-        send_leg(a_short["pf"], short_token, 2, s["qty"]).add_done_callback(lambda f: settled(name, "short", "enter", f))
+        t = threading.Timer(LEG_FILL_WAIT_S, long_fill_timeout, (name, a_long["pf"]))
+        t.daemon = True
+        t.start()
         return True
+
+    def send_short(name):
+        """LEG 2: SELL the OTM3 CE, now that the OTM1 CE is CONFIRMED FILLED. Called from on_trade, so it runs the moment the fills land.
+
+        The spread is legged in on purpose. Until the long CE is really held, selling the short one would leave a NAKED SHORT CALL,
+        whose loss is unbounded -- the long CE is what caps it. The cost is that the net debit is not locked in at the signal: the short
+        goes out at whatever it is worth when the long fills, so the debit paid can differ from the one the signal saw."""
+        pos = state[name]["position"]
+        if pos is None or pos["short_sent"] or pos["state"] not in ("entering", "open"):
+            return
+        short_px = last_px.get(pos["short_token"]) or pos["entry_short"]
+        long_px = last_px.get(pos["long_token"]) or pos["entry_long"]
+        pos["short_sent"] = True
+        if short_px and long_px:
+            pos["entry_net"] = long_px - short_px                  # the debit really paid, against the long's own entry
+        print(f"{name}: leg 2 of 2 -- the long {pos['long_strike']:g} CE has filled, SELL {pos['qty']} lot(s) "
+              f"{pos['short_strike']:g} CE at {short_px:g} on PF {pos['pf_short']} (net debit {pos['entry_net']:+.2f})")
+        send_leg(pos["pf_short"], pos["short_token"], 2, pos["qty"]).add_done_callback(
+            lambda f: settled(name, "short", "enter", f))
+
+    def settle_entry(name):
+        """Both legs are confirmed filled: replace the pre-trade ESTIMATES with the real execution prices, and with them the NET DEBIT
+        that every %-of-entry exit is measured against. Printed once, so the real debit is in the log beside the quoted one."""
+        pos = state[name]["position"]
+        if pos is None or pos.get("settled"):
+            return
+        l_px = avg_fill(pos["pf_long"], pos["long_token"])
+        s_px = avg_fill(pos["pf_short"], pos["short_token"])
+        if not l_px or not s_px:
+            return
+        pos["settled"] = True
+        was = pos["entry_net"]
+        pos["entry_long"], pos["entry_short"] = l_px, s_px
+        pos["entry_net"] = l_px - s_px
+        print(f"{name}: both legs filled -- bought {pos['long_strike']:g} at {l_px:g}, sold {pos['short_strike']:g} at {s_px:g}, so "
+              f"the REAL net debit is {pos['entry_net']:+.2f} (quoted {was:+.2f}, {pos['entry_net'] - was:+.2f} of legging-in slip). "
+              f"The target, stop and trail are all measured against the real one from here.")
+        if pos["entry_net"] <= 0:
+            print(f"{name}: WARNING -- the spread actually opened for a CREDIT ({pos['entry_net']:+.2f}), so a %-of-debit move has no "
+                  f"meaning. The exits will read oddly: watch it, or close with dipbounce_exit_all().")
+
+    def long_fill_timeout(name, pf):
+        """The long CE never filled inside LEG_FILL_WAIT_S, so the short was never sold. Nothing is naked -- that is the point of buying
+        first -- but a long CE alone is not the trade, so it is closed and the filters are waited for again."""
+        pos = state[name]["position"]
+        if pos is None or pos["pf_long"] != pf or pos["short_sent"]:
+            return
+        got, raw = lots_filled(pf, pos["long_token"]), filled.get(pf, 0)
+        pos["short_sent"], pos["short_ok"] = True, False
+        pos["state"] = "open"
+        if got >= pos["qty"] > 0:                                  # the market did its part: something on OUR side did not
+            print(f"{name}: the long leg FILLED IN FULL ({got} of {pos['qty']} lot(s) = {raw} qty) but the short was never sold "
+                  f"inside {LEG_FILL_WAIT_S}s. That is not a market problem -- the fill arrived and nothing acted on it. Look for "
+                  f"a listener error in the log. Closing the long leg.")
+        else:
+            print(f"{name}: the long leg "
+                  + (f"filled only {got} of {pos['qty']} lot(s) ({raw} qty)" if got > 0 else f"did not fill at all ({raw} qty)")
+                  + f" inside {LEG_FILL_WAIT_S}s and the short was never sold; closing the long leg rather than hold half a spread")
+        leave(name, f"the long leg did not complete inside {LEG_FILL_WAIT_S}s")
 
     def leave(name, why):
         pos = state[name]["position"]
@@ -594,10 +718,17 @@ def run_dipbounce():
                 if 100.0 * ((long_px - short_px) / pos["entry_net"] - 1.0) > 0:
                     day_now()["won"] = True                        # closed green: no further entry today
                     print(f"{STRATEGY}: {name} closed in profit -- no more entries today (STOP_DAY_ON_PROFIT)")
-        print(f"{name}: {why}, closing (net now {last_px.get(pos['long_token'], float('nan')):g} - "
-              f"{last_px.get(pos['short_token'], float('nan')):g})")
+        sold = bool(pos.get("short_ok"))                           # whether the short CE was ever actually sold (leg 2 may never have gone)
+        print(f"{name}: {why}, closing ("
+              + (f"net now {last_px.get(pos['long_token'], float('nan')):g} - "
+                 f"{last_px.get(pos['short_token'], float('nan')):g}" if sold
+                 else "the short leg was never sold, so only the long leg is held")
+              + ")")
+        if sold:                                                   # buy the SHORT back first: squaring the long first and then failing
+            send_exit(pos["pf_short"]).add_done_callback(lambda f: settled(name, "short", "exit", f))      # on the short would leave a
+        else:                                                      # NAKED SHORT CALL, which is what this ordering exists to prevent
+            pos["short_closed"] = True                             # nothing was ever sold on it: it needs no exit
         send_exit(pos["pf_long"]).add_done_callback(lambda f: settled(name, "long", "exit", f))
-        send_exit(pos["pf_short"]).add_done_callback(lambda f: settled(name, "short", "exit", f))
 
     # ---- tick exits: the combined spread move, checked on every price tick of EITHER leg (the CE legs' only price source) ----------------
     tick_state = []                                                # [the table of open legs' tokens, the tick listener] once the tick exits are on
@@ -689,14 +820,30 @@ def run_dipbounce():
         (USER * PF_PER_USER + the book's pf), converted back before matching. DISPLAY ONLY: both legs are closed with `squareup`, which
         closes whatever the engine really holds, so no quantity decision depends on this -- it is here because status() used to show the
         ORDERED size, which on a partly filled leg is simply wrong (and a spread can fill one leg and not the other)."""
-        ch = update.added(["PF", "buy_sell", "fill_quantity"])
+        ch = update.added(["PF", "buy_sell", "fill_quantity", "fill_price"])
         if ch is None:
             return
-        for wire_pf, bs, qty in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"]):
-            pf = int(wire_pf) - USER * PF_PER_USER
-            if pf in pf_side:
-                q = int(qty)
+        for wire_pf, bs, qty, px in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"], ch["fill_price"]):
+            try:                                                   # NEVER let one row kill this listener: Deephaven DROPS a listener
+                pf = int(wire_pf) - USER * PF_PER_USER             # that raises, and from then on no fill is seen at all -- which
+                if pf not in pf_side:                              # would leave leg 2 unreleased and the position untracked for the
+                    continue                                       # rest of the session. (Seen on 130: one UnboundLocalError in this
+                q = int(qty)                                       # function silently stopped every later fill.)
                 filled[pf] = filled.get(pf, 0) + (q if int(bs) == pf_side[pf] else -q)
+                if int(bs) == pf_side[pf] and q > 0 and float(px) > 0:        # OPENING fills only: a squareup must not move the
+                    v = fill_val.setdefault(pf, [0.0, 0])                     # entry price the exits are measured against
+                    v[0] += float(px) * q
+                    v[1] += q
+                for nm, s2 in list(state.items()):                 # LEG 2: the long leg's fills are in, so the short may now be sold
+                    p2 = s2["position"]
+                    if (p2 is not None and not p2["short_sent"] and p2["pf_long"] == pf
+                            and lots_filled(pf, p2["long_token"]) >= p2["qty"] > 0):
+                        send_short(nm)
+                    elif p2 is not None and p2["pf_short"] == pf and lots_filled(pf, p2["short_token"]) >= p2["qty"] > 0:
+                        settle_entry(nm)                           # both legs in: the REAL net debit replaces the quoted one
+            except Exception as e:
+                print(f"{STRATEGY}: a fill row could not be handled ({e!r}); the listener is kept alive so later fills still "
+                      f"arrive, but check this -- leg 2's release and the position's size both read these numbers")
 
     def start_trade_listener(attempt=1):
         """orders_trade is a plain console table, not a service's own, so it may not be in the session yet when this script starts.
@@ -723,7 +870,7 @@ def run_dipbounce():
         properly on when BOTH legs filled: one leg short of the other is a naked option, so it is shown per leg."""
         if trade_listener[0] is None:
             return "?", "?"
-        return filled.get(pos["pf_long"], 0), filled.get(pos["pf_short"], 0)
+        return lots_filled(pos["pf_long"], pos["long_token"]), lots_filled(pos["pf_short"], pos["short_token"])
 
     def status():
         open_n = sum(1 for s in state.values() if s["position"] is not None)
