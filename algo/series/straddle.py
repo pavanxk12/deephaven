@@ -42,11 +42,15 @@ class StraddleConfig:
 
 @dataclass(frozen=True)
 class SeriesDef:
-    ref: int            # token whose price decides the at-the-money strike: the future, or the spot when there is no future
+    ref: int            # token whose price decides the at-the-money strike: the future, or the spot when there is no future.
+                        # Ignored when ref_kind is "CHAIN".
     strikes: np.ndarray
     ce: tuple[int, ...]
     pe: tuple[int, ...]
-    ref_kind: str = "FUT"
+    ref_kind: str = "FUT"   # "FUT" | "SPOT" | "CHAIN". "CHAIN" means there is no future AND no spot, so the forward is
+                            # built from the OPTIONS THEMSELVES (chain_forward) -- the only way to run SPX/SPXW, which have
+                            # neither in the master. The decision is made on THIS, never on `ref` being falsy: 0 is a
+                            # perfectly legitimate token, and treating it as "no reference" silently ignored a real price.
 
 
 def implied_vol(v: float, synthetic: float, dte: int) -> float:
@@ -164,33 +168,60 @@ def reference_future(fut_expiries: list, option_expiry) -> int:
     return len(fut_expiries) - 1
 
 
+def chain_forward(strikes: np.ndarray, ce: tuple, pe: tuple, get) -> tuple[float, int]:
+    """The forward price built from the OPTION CHAIN ALONE, and the strike index it came from.
+
+    Put-call parity says C - P = F - K. So C - P falls as the strike rises and crosses zero AT the forward, which gives two
+    things at once:
+
+      * the at-the-money strike is the one where **|C - P| is smallest**;
+      * the forward is then **C - P + K** at that strike.
+
+    No future and no spot are needed -- which is the point. SPX and SPXW have neither in the contract master (index options
+    with no listed index instrument and no future), so a reference token can never be found for them and the whole series
+    used to be skipped. The chain is the only honest source of their underlying price anyway: it is what the options are
+    actually priced off.
+
+    Only strikes where BOTH legs have a live price are considered. Returns (0.0, -1) when none do, which the caller treats
+    the same as a missing reference price: no row this minute.
+    """
+    best_i, best_gap, forward = -1, float("inf"), 0.0
+    for i in range(len(strikes)):
+        c, p = get(ce[i]), get(pe[i])
+        if not c or not p:
+            continue
+        gap = abs(c - p)
+        if gap < best_gap:
+            best_i, best_gap, forward = i, gap, (c - p) + float(strikes[i])
+    return forward, best_i
+
+
 def build_series(master, cfg: StraddleConfig, today: pd.Timestamp, log=None) -> dict:
     """{(symbol, 'YYYY-MM-DD'): SeriesDef} for the chosen symbols and the `cfg.expiries` nearest option expiries.
 
-    Expiries are counted over everything listed (weeklies included). The at-the-money reference is the future that matches
-    each expiry; **a symbol with no (unexpired) future falls back to its spot**; a symbol with neither is skipped.
+    Expiries are counted over everything listed (weeklies included). The at-the-money reference is, in order of preference:
+    the future that matches each expiry; **the spot, when there is no (unexpired) future**; and failing both, the
+    **chain itself** (ref_kind "CHAIN"), where the forward is built by put-call parity -- see chain_forward. Nothing is
+    skipped for want of a reference any more: an optioned symbol always has at least its own chain.
     """
     say = log.info if log else (lambda *a: None)
     futs = master.futs[master.futs["expiry"] >= today].sort_values("expiry")
     chain = master.chain[master.chain["expiry"] >= today]
     spot = master.spot_of
-    with_future = set(futs["TckrSymb"])
     optioned = set(chain["TckrSymb"])
-    all_syms = sorted(optioned & (with_future | set(spot)))
-    unusable = sorted(optioned - set(all_syms))
-    if unusable:
-        say("no future and no spot for %d symbol(s), skipped: %s", len(unusable), ", ".join(unusable[:12]))
+    all_syms = sorted(optioned)
     if cfg.symbols is None:
         use = all_syms
     else:
         use = [s.upper() for s in cfg.symbols if s.upper() in all_syms]
         for s in cfg.symbols:
             if s.upper() not in all_syms:
-                say("%s: no options, or no future and no spot, in master: skipped", s)
+                say("%s: no options in master: skipped", s)
 
     fut_by_sym = {s: g for s, g in futs.groupby("TckrSymb")}
     by_sym = {s: g for s, g in chain.groupby("TckrSymb")}
-    defs, on_later_future, on_spot = {}, 0, 0
+    defs, on_later_future, on_spot, on_chain = {}, 0, 0, 0
+    chain_syms = []
     for s in use:
         c = by_sym[s]
         f = fut_by_sym.get(s)
@@ -205,14 +236,23 @@ def build_series(master, cfg: StraddleConfig, today: pd.Timestamp, log=None) -> 
                 ref, kind = fut_tokens[k], "FUT"
                 if fut_exps[k] != exp:
                     on_later_future += 1
-            else:
+            elif s in spot:
                 ref, kind = spot[s], "SPOT"
                 on_spot += 1
+            else:
+                ref, kind = 0, "CHAIN"               # no future, no spot: the chain's own forward (put-call parity)
+                on_chain += 1
+                if s not in chain_syms:
+                    chain_syms.append(s)
             defs[(s, exp.strftime("%Y-%m-%d"))] = SeriesDef(
                 ref=ref, ref_kind=kind, strikes=cc["strike"].to_numpy(dtype=float),
                 ce=tuple(int(x) for x in cc["ce_token"]), pe=tuple(int(x) for x in cc["pe_token"]))
     if on_spot:
         say("%d of %d series use the spot as reference (no future)", on_spot, len(defs))
+    if on_chain:
+        say("%d of %d series have no future and no spot, so the forward comes from the CHAIN itself "
+            "(put-call parity, at the strike where |C-P| is smallest): %s",
+            on_chain, len(defs), ", ".join(chain_syms[:12]))
     if on_later_future:
         say("%d of %d series reference a later (monthly) future than their own expiry", on_later_future, len(defs))
     return defs
@@ -346,7 +386,10 @@ class StraddleEngine:
     def _sample_one(self, key, d: SeriesDef, st: _State, stamp: str, now_ts: float, when: datetime):
         cfg = self.cfg
         get = lambda tok: self._price(tok, now_ts)       # noqa: E731
-        fut = get(d.ref)                                   # the future, or the spot when the symbol has no future
+        if d.ref_kind == "CHAIN":                          # no future and no spot (SPX/SPXW): the chain's OWN forward, by
+            fut, _ = chain_forward(d.strikes, d.ce, d.pe, get)      # put-call parity, at the strike where |C-P| is smallest
+        else:
+            fut = get(d.ref)                               # the future, or the spot when the symbol has no future
         if not fut:
             return None
         strikes, n = d.strikes, len(d.strikes)

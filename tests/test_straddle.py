@@ -150,19 +150,23 @@ def spot_master():
 def test_a_symbol_without_a_future_uses_its_spot_and_a_symbol_with_one_keeps_the_future():
     m = spot_master()
     defs = build_series(m, StraddleConfig(window=1), pd.Timestamp("2030-01-01"))
-    assert sorted(defs) == [("FUTS", "2030-01-30"), ("SPOTONLY", "2030-01-30")]
+    assert sorted(defs) == [("BARE", "2030-01-30"), ("FUTS", "2030-01-30"), ("SPOTONLY", "2030-01-30")]
     assert (defs[("FUTS", "2030-01-30")].ref, defs[("FUTS", "2030-01-30")].ref_kind) == (1, "FUT")      # the future wins
     assert (defs[("SPOTONLY", "2030-01-30")].ref, defs[("SPOTONLY", "2030-01-30")].ref_kind) == (3, "SPOT")
+    assert defs[("BARE", "2030-01-30")].ref_kind == "CHAIN"     # neither: the chain's own forward, not a skip
 
 
-def test_a_symbol_with_neither_is_skipped_and_named_in_the_log(caplog):
+def test_a_symbol_with_neither_a_future_nor_a_spot_uses_the_chain_and_says_so(caplog):
+    """It used to be skipped. SPX and SPXW have no future and no listed index, so a skip meant they could never have a
+    straddle series at all -- and the chain is the only honest source of their forward anyway."""
     import logging
     m = spot_master()
     with caplog.at_level(logging.INFO, logger="algo.straddle"):
-        build_series(m, StraddleConfig(window=1), pd.Timestamp("2030-01-01"), logging.getLogger("algo.straddle"))
+        defs = build_series(m, StraddleConfig(window=1), pd.Timestamp("2030-01-01"), logging.getLogger("algo.straddle"))
     text = " ".join(r.getMessage() for r in caplog.records)
-    assert "BARE" in text and "1 of 2 series use the spot" in text
-    build_series(m, StraddleConfig(window=1, symbols=("BARE", "SPOTONLY")), pd.Timestamp("2030-01-01"))   # asking for it by name does not raise
+    assert "BARE" in text and "from the CHAIN itself" in text and "1 of 3 series use the spot" in text
+    assert ("BARE", "2030-01-30") in defs and defs[("BARE", "2030-01-30")].ref_kind == "CHAIN"
+    build_series(m, StraddleConfig(window=1, symbols=("BARE", "SPOTONLY")), pd.Timestamp("2030-01-01"))   # by name: fine
 
 
 def test_after_the_future_has_expired_the_spot_takes_over():
