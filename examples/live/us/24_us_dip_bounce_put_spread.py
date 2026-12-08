@@ -1,6 +1,6 @@
 # US "OVERSOLD BOUNCE" PUT CREDIT SPREAD on SPXW + LimitOrder: a plain script (functions, no class). Paste in the US server's
 # terminal after the services are up (init.py). It is the US twin of india/23_dip_bounce_put_spread.py: the SAME five filters and
-# the SAME two straddle-point exits (VT and the roll), on the US market's OWN execution -- every entry and every exit is a
+# the SAME two straddle-point exits (VT and the drop), on the US market's OWN execution -- every entry and every exit is a
 # LimitOrder on its own portfolio, spread-gated and then chased, and NOTHING is ever squared up. See docs/US.md.
 #
 #   The idea          an index that has been sold off, with its straddle cheap and NOT being bid: SELL the bounce's premium with a
@@ -19,10 +19,18 @@
 #                       5. and VT was KNOWN and STRICTLY BELOW VT_MAX on each of the VT_RUN (5) points before it
 #   The gates         the nearest OPTION expiry is ONLY_DTE days away; inside the WINDOW and before EXIT_AT; at most
 #                     MAX_ENTRIES_PER_DAY entries in a day; ONE position at a time, across every underlying.
-#   The exits         first to fire. The two that carry the book are VT and the ROLL:
+#   The exits         first to fire. The one that carries the book is VT, with the DROP as the safety exit:
 #                       VT        closed the moment VT reaches VT_OUT (1.025): vol is being bid, the premium sold is no longer cheap
-#                       ROLL      if the Synthetic has fallen ROLL_DROP points from where THIS position opened, the spread is closed
-#                                 and a FRESH one is opened around the new money, filters or no filters. THE ROLL IS THE EDGE.
+#                       DROP      if the Synthetic has fallen ROLL_DROP points from where THIS position opened, the spread is
+#                                 CLOSED. ROLL_REENTER then decides what happens next:
+#                                   False (MEASURED BETTER)  the book goes flat and the five filters have to fire again. On the
+#                                                            backtest this was +$5,337 at 5c a leg against +$4,420 for the forced
+#                                                            re-entry, Sharpe 3.87 vs 2.98, maxDD -67.7% vs -75.3%.
+#                                   True  (the old rule)     a FRESH spread is opened at the new money, filters or no filters.
+#                                 THE DROP IS A GOOD EXIT AND A BAD RE-ENTRY TRIGGER: all 9 roll events in the sample fired while
+#                                 VT was RISING, because a ROLL_DROP fall in SPXW *is* a vol event -- so a forced re-entry always
+#                                 sells a fresh credit spread into premium that is about to get dearer. The 9 rolls averaged
+#                                 -4.41 pts (-$441) each, 0 of 9 closed green, and each cost about 32% of the rolled credit.
 #                       target    +TARGET_PCT of the credit taken, on every TICK of either leg. None = off.
 #                       stop      -STOP_PCT of the credit taken, with the usual trail. None = off.
 #                       time      EXIT_AT (15:45 New York): every position is closed with a LIMIT ORDER, then the script stops.
@@ -190,6 +198,12 @@ def run_dipbounce_put_us():
     VT_RUN = P["VT_RUN"]
     VT_OUT = P["VT_OUT"]
     ROLL_DROP = P["ROLL_DROP"]
+    # False: a ROLL_DROP fall CLOSES the spread and does NOT re-open one -- the five filters have to fire again.
+    # True: the old rule (close and immediately re-sell at the new money). MEASURED better at False: +$5,337 at
+    # 5c a leg against +$4,420, Sharpe 3.87 vs 2.98, maxDD -67.7% vs -75.3%, because all 9 roll events in the
+    # sample fired while VT was RISING. .get() so an older params.ini without the key keeps the OLD behaviour
+    # rather than silently changing underneath you.
+    ROLL_REENTER = P.get("ROLL_REENTER", True)
     ONLY_DTE = tuple(P["ONLY_DTE"])
     WINDOW = (_ptime(P, "WINDOW_START"), _ptime(P, "WINDOW_END"))
     EXIT_AT = _ptime(P, "EXIT_AT")
@@ -244,6 +258,12 @@ def run_dipbounce_put_us():
     else:
         print(f"{STRATEGY}: the straddle is already running, its Synthetic/V/VT are used as they are")
 
+    print(f"{STRATEGY}: the {ROLL_DROP:g} pt drop "
+          + ("CLOSES the spread and does NOT re-open it (ROLL_REENTER False -- the measured setting: the drop is a good exit and a "
+             "bad re-entry trigger, since every roll in the backtest fired while VT was rising)" if not ROLL_REENTER
+             else f"CLOSES the spread and RE-OPENS a fresh one at the new money (ROLL_REENTER True, at most {MAX_ROLLS_PER_DAY} a "
+                  f"day) -- measured WORSE by about $917 at 5c a leg, with a lower Sharpe and a deeper drawdown"))
+
     # ---- the nearest option expiry (fixed for the day: what straddle_series and `strikes()` are both read against) --------------------
     def setup(name):
         exp = expiries(name, "OPT", show=False)
@@ -287,7 +307,8 @@ def run_dipbounce_put_us():
         state[name] = info
         cfg = UNDERLYINGS[name]
         print(f"{name}: ready, nearest option expiry {info['key'][1]}, {info['qty']} lot(s); SELL PE ATM{cfg['SHORT_OFF']:+d} / "
-              f"BUY PE ATM{cfg['LONG_OFF']:+d}, picked fresh at each entry and at each roll")
+              f"BUY PE ATM{cfg['LONG_OFF']:+d}, picked fresh at each entry"
+              + (" and at each roll" if ROLL_REENTER else ""))
     if not state:
         raise ValueError("no underlying could be set up (see the messages above): nothing to trade")
 
@@ -414,7 +435,7 @@ def run_dipbounce_put_us():
 
     def on_straddle(update, is_replay):
         """Every new straddle_series point (about once a minute): update the tracking, then -- IN THIS ORDER -- manage an open position
-        (the VT exit and the ROLL are both read off this point, not off ticks) and only then look for a new entry."""
+        (the VT exit and the DROP are both read off this point, not off ticks) and only then look for a new entry."""
         cols = ["Time", "Symbol", "Expiry", "Synthetic", "V"] + (["VT"] if has_vt[0] else [])
         ch = update.added(cols)
         if ch is not None:
@@ -424,7 +445,7 @@ def run_dipbounce_put_us():
                 if name is None:
                     continue
                 update_tracking(name, synth, v, vt)
-                manage_bar(name)                                   # VT_OUT and the ROLL
+                manage_bar(name)                                   # VT_OUT and the DROP
                 check_entry(name)
         if past_exit() and not stopping:
             stopping.append(True)
@@ -432,7 +453,7 @@ def run_dipbounce_put_us():
 
     def manage_bar(name):
         """The two exits that are read off a straddle point, not off a tick. VT first: if vol is being bid the position goes, and the
-        roll is pointless. Then the roll -- which closes and RE-OPENS around the new money, filters or no filters."""
+        drop is pointless. Then the DROP -- which CLOSES, and only re-opens at the new money when ROLL_REENTER is True."""
         st = state[name]
         pos = st["position"]
         if pos is None or pos["state"] != "open":
@@ -443,6 +464,20 @@ def run_dipbounce_put_us():
             return
         synth = st.get("last_synth")
         if ROLL_DROP is not None and synth and synth <= pos["spot"] - ROLL_DROP:
+            fall = pos["spot"] - synth
+            if not ROLL_REENTER:
+                # MEASURED: the drop is a good EXIT and a bad RE-ENTRY trigger. On the backtest (21 qualifying
+                # SPXW sessions, with the roll's loss booked against the OLD spread's own strikes) closing at
+                # the drop and letting the five filters find the next entry was +$5,337 at 5c a leg, against
+                # +$4,420 for the forced re-entry and +$4,633 for ignoring the drop entirely -- Sharpe 3.87 vs
+                # 2.98, maxDD -67.7% vs -75.3%. The reason: all 9 roll events fired while VT was RISING (a
+                # ROLL_DROP fall in SPXW IS a vol event), so the fresh spread is always sold into premium that
+                # is about to get dearer. pos["roll"] stays False, so legs_closed() does NOT call reenter()
+                # and the book simply waits for the filters again.
+                count("drop-exit (no re-entry)")
+                leave(name, f"the Synthetic is {fall:.0f} pts below the {pos['spot']:.0f} it was entered at: "
+                            f"closing and NOT re-opening (ROLL_REENTER False)")
+                return
             day = day_now()
             if MAX_ROLLS_PER_DAY is not None and day["rolls"] >= MAX_ROLLS_PER_DAY:
                 count("roll refused (MAX_ROLLS_PER_DAY)")          # the spread is STILL CLOSED -- only the re-entry is held back, so the
@@ -450,7 +485,7 @@ def run_dipbounce_put_us():
                             f"closing WITHOUT re-opening")         # short strike never goes deep in the money unwatched
                 return
             pos["roll"] = True                                     # legs_closed() re-opens once BOTH legs are really closed
-            leave(name, f"roll: the Synthetic is {pos['spot'] - synth:.0f} pts below the {pos['spot']:.0f} it was entered at")
+            leave(name, f"roll: the Synthetic is {fall:.0f} pts below the {pos['spot']:.0f} it was entered at")
 
     def check_entry(name):
         """The five filters. Every live one is a column of the straddle series itself -- Synthetic, V and VT -- and the one historical
@@ -596,7 +631,6 @@ def run_dipbounce_put_us():
                   + ". This engine is NOT reporting in lots after all, so every exit sized from fills is wrong by that factor. "
                     "Stop and check before trading further. ***")
 
-
     def best_price(token, order_side):
         b, a = best.get(token, (0, 0))
         return a if order_side == 1 else b
@@ -652,7 +686,7 @@ def run_dipbounce_put_us():
 
     def slot_of(token):
         """The next free portfolio slot of a leg token, registering the token with the book the first time it is used (the legs are not
-        known at startup: they are picked fresh at each entry and at each roll)."""
+        known at startup: they are picked fresh at each entry)."""
         if token not in next_slot:
             try:
                 pf_track(STRATEGY, [int(token)], slots=100)
@@ -680,7 +714,7 @@ def run_dipbounce_put_us():
     def exit_reason(pos, move):
         """Why `move` -- the SPREAD's P&L as a % of the CREDIT TAKEN -- should exit now, or None. A credit spread makes money as it gets
         CHEAPER, so move = (credit - what it is worth now) / credit. These are the OPTIONAL tick exits: with TARGET_PCT and STOP_PCT both
-        None the position is carried by the VT exit, the roll and the close."""
+        None the position is carried by the VT exit, the drop and the close."""
         pos["peak"] = move if pos.get("peak") is None else max(pos["peak"], move)
         if TARGET_PCT is not None and move >= TARGET_PCT:
             return f"target {move:+.2f}%"
@@ -731,7 +765,7 @@ def run_dipbounce_put_us():
         """The filters passed (or a roll fired): pick the legs NOW (so their ticks can be followed and their spreads measured) and wait
         for BOTH to be tight enough. Nothing is sent yet. False when the legs could not be picked at all.
         `roll` is carried through to fire_entry so that a roll is NOT counted against MAX_ENTRIES_PER_DAY -- it is the same trade
-        following the index down, and it has its own MAX_ROLLS_PER_DAY cap."""
+        following the index down, and it has its own MAX_ROLLS_PER_DAY cap. With ROLL_REENTER False nothing ever passes roll=True."""
         legs_ = pick_legs(name)
         if legs_ is None:
             print(f"{name}: could not pick the PE strikes right now (no Synthetic, or not enough strikes either side of the money), no trade")
@@ -922,7 +956,7 @@ def run_dipbounce_put_us():
         if ok:
             later(release_entry, name, which, leg["pf"], leg["token"], leg["qty"], 1)
             if pos["short"]["ok"] and pos["long"]["ok"]:
-                pos["state"] = "open"                              # both legs are working: the VT exit and the roll may act from here
+                pos["state"] = "open"                              # both legs are working: the VT exit and the drop may act from here
             return
         print(f"{name}: {which} leg entry FAILED ({why})")
         live.discard(leg["pf"])
@@ -1185,7 +1219,8 @@ def run_dipbounce_put_us():
               f"be exited again")
 
     def legs_closed(name):
-        """Called when a leg finishes closing: once BOTH are done the position is gone -- and a ROLL goes straight back in."""
+        """Called when a leg finishes closing: once BOTH are done the position is gone -- and a ROLL goes straight back in. With
+        ROLL_REENTER False, pos["roll"] is never set, so nothing is ever re-opened from here."""
         pos = state[name]["position"]
         if pos is None or not (pos["short"]["done"] and pos["long"]["done"]):
             return
@@ -1197,9 +1232,12 @@ def run_dipbounce_put_us():
             reenter(name)
 
     def reenter(name):
-        """The roll: straight back in around the NEW money, no filters. It still goes through the spread gate, because an order that is
-        not priced is not an order -- but it does NOT count against MAX_ENTRIES_PER_DAY (it is the same trade following the index down).
-        MAX_ROLLS_PER_DAY caps it; manage_bar() checks that BEFORE closing, so a refused roll closes without re-opening."""
+        """The roll: straight back in around the NEW money, no filters. Only ever reached when ROLL_REENTER is True. It still goes
+        through the spread gate, because an order that is not priced is not an order -- but it does NOT count against
+        MAX_ENTRIES_PER_DAY (it is the same trade following the index down). MAX_ROLLS_PER_DAY caps it; manage_bar() checks that
+        BEFORE closing, so a refused roll closes without re-opening."""
+        if not ROLL_REENTER:                                       # belt and braces: nothing should reach here while it is off
+            return
         if not (in_window() and algo_sending(STRATEGY)):
             print(f"{name}: the roll is not re-entered (outside the window, or sending is OFF); the book is flat")
             return
@@ -1516,8 +1554,9 @@ def run_dipbounce_put_us():
         open_n = sum(1 for s in state.values() if s["position"] is not None)
         d = day_now()
         print(f"{STRATEGY}: sending {'ON' if algo_sending(STRATEGY) else 'OFF'}, {open_n} open position(s), {len(state)} underlying(s); "
-              f"{d['entries']}/{MAX_ENTRIES_PER_DAY} entries and {d['rolls']}"
-              f"{'' if MAX_ROLLS_PER_DAY is None else '/' + str(MAX_ROLLS_PER_DAY)} roll(s) today"
+              f"{d['entries']}/{MAX_ENTRIES_PER_DAY} entries"
+              + (f" and {d['rolls']}{'' if MAX_ROLLS_PER_DAY is None else '/' + str(MAX_ROLLS_PER_DAY)} roll(s) today"
+                 if ROLL_REENTER else " today; the drop is an EXIT ONLY (ROLL_REENTER False)")
               + (", a trade closed green so the day is over" if d["won"] else "")
               + ("" if has_vt[0] else ", straddle_series has NO VT column so nothing can be entered")
               + ("" if trade_listener[0] is not None else ", orders_trade is NOT being followed so no exit can be sized"))
@@ -1535,7 +1574,9 @@ def run_dipbounce_put_us():
                       f"{pos['long_strike']:g} PE  "
                       + ("the long leg is held, the short is NOT sold yet" if not credit
                          else f"credit {credit:+.2f} now {shown:+.2f} ({move:+.2f}%)")
-                      + f"  entered at Synthetic {pos['spot']:.0f}, rolls below {roll_at:.0f}, out on VT >= {VT_OUT}  PF "
+                      + f"  entered at Synthetic {pos['spot']:.0f}, "
+                      + (f"rolls below {roll_at:.0f}" if ROLL_REENTER else f"CLOSES (no re-entry) below {roll_at:.0f}")
+                      + f", out on VT >= {VT_OUT}  PF "
                       + f"{pos['short']['pf'] if pos['short']['pf'] is not None else '-'}/{pos['long']['pf']}  {pos['state']}")
             else:
                 def _f(x):

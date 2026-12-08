@@ -10,3 +10,9 @@ history/
 
 # server logins and other local settings at the repo root never go in git
 /*.ini
+
+# deploy/ALGO is the staging area tools/build_wheels.py fills for one market at a time.
+# The WHEEL is a build artifact, so it is not tracked -- but VERSION and CHECKSUM ARE, so git
+# records which build was shipped to a box and when. See DEPLOY.md.
+/deploy/ALGO/*.whl
+/deploy/ALGO.zip

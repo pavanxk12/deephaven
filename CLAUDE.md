@@ -1,0 +1,155 @@
+# Working in this repo
+
+`algo` is one library serving two exchanges. The market is a **runtime switch**
+(`install(ns, "NSE" | "US")`), never a build-time one. Two wheels exist for provenance and an
+independent deploy cadence, not because the code differs — anything that must behave differently
+per market is gated on `app.market.code` where it lives.
+
+---
+
+## Hard rules
+
+**1. Never change a pinned `FROM ghcr.io/deephaven/server…` line.** Not while editing a Dockerfile
+for a wheel, not in passing. Moving the pin is a separate, deliberately tested change. See
+[DEPLOY.md](DEPLOY.md).
+
+**2. Never run `docker build` or `docker compose build`.** DevOps does that, on the box. This repo's
+job ends at the wheel in `deploy/ALGO/`.
+
+**3. Spread / limit-order / chase work is US-only** — scripts `08`, `14`, `20`, `24`, `26`. Do not
+port it to the India scripts. When touching shared code (`algo/ui/console.py`, `controls.py`,
+`bridge.py`, `automation.py`), check the India side for side effects before shipping.
+
+**4. Fills are reported in different units per market.** This has bitten us.
+
+| | order `QTY` | `orders_trade.fill_quantity` | so |
+|---|---|---|---|
+| India (CrossOrder) | **lots** | **exchange qty** — 1 NIFTY lot = 65 | **divide by the lot size** |
+| US (LimitOrder) | **lots** | **lots** | no conversion |
+
+Lot sizes: NIFTY **65**, SPXW **100** — but **never hardcode them.** Read `LotSize` from
+`master.opt["lot"]` (`CONTRACT_COLUMNS` in `algo/core/config.py`; US does not override the key).
+Note `app.master` **is** the `MasterData`, not the `Master` plugin. Return `0`, not `1`, when the lot
+size is unknown, so "unknown" stays distinguishable from "lot size 1".
+
+**5. Never read a live table from inside a table listener.** `to_pandas`/snapshotting a refreshing
+table from the update-processing thread raises `Previous values requested or inconsistent`, and
+**Deephaven then drops the listener** — so every later update is silently lost. `exec_ctx` supplies
+the query context but does not make it legal. Inside a listener use cached tick state, or the
+values already in the update chunk. Wrap each row of a fill listener in `try/except` so one bad row
+cannot kill it.
+
+**6. Prices in `orders_trade` and the feed are raw.** Divide by the contract's own divisor
+(`master.divisor_of`, 100 for NSE, 10000 for US options). `fill_price` is the real execution price;
+a pre-trade `feed_price()` snapshot is only a guess and must not be used as the base of a
+%-of-entry exit.
+
+---
+
+## Deploying a wheel
+
+Full procedure in **[DEPLOY.md](DEPLOY.md)**. The short form:
+
+```bash
+python tools/build_wheels.py us            # or india -> deploy/ALGO/{wheel,VERSION,CHECKSUM}
+cd deploy && zip -r ALGO.zip ALGO && cd ..
+scp -P 2222 deploy/ALGO.zip ubuntu@192.168.1.150:/home/ubuntu/US/deephaven/
+```
+
+On the box, `algo`'s files live in `<stack>/deephaven/ALGO/`, newest wheel only. The Dockerfile
+lines DevOps updates — and the **only** ones a wheel release touches:
+
+```dockerfile
+COPY ALGO/algo-<VERSION>-py3-none-any.whl /tmp/
+RUN python3 -m pip uninstall -y algo \
+ && python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
+      /tmp/algo-<VERSION>-py3-none-any.whl
+```
+
+`uninstall` first because the version scheme changed and an old install can leave files behind;
+`--force-reinstall` because pip reads `20261208.1+us` as plain `20261208.1` and would call it
+already satisfied; `--no-deps` because the layer above installed them and an image build must not
+reach the network.
+
+Then build and start. `--no-deps deephaven` is right only when the rest of the stack is already
+running; on a fully stopped box use `docker compose up -d` for everything, and `restart` only when
+the image has not changed.
+
+```bash
+docker compose build deephaven && docker compose up -d --no-deps deephaven
+docker exec algofusion-deephaven python3 -c "import algo; print(algo.build_info())"
+```
+
+The market is **not** taken from `ALGO_MARKET` on these boxes: `init.py` calls
+`algo.install(globals(), "US")` explicitly. 150 sets no `ALGO_MARKET` at all, and a comment in its
+`init.py` claiming the image sets it is stale.
+
+Versioning is `YYYYMMDD.<minor>.MARKET` (`VERSION` → `20261208.1.US`; the wheel carries the PEP 440
+form `20261208.1+us`). `CHECKSUM` is the `cksum` line, for proving the wheel survived the transfer.
+
+---
+
+## The boxes
+
+| box | market | stack | notes |
+|---|---|---|---|
+| 192.168.1.150 | US | `/home/ubuntu/US` (compose at `US/docker-compose.yml`) | pinned `server:43.0` by **tag**. Whole stack **stopped** as of 2026-12-08, and its compose build contexts are relative to a `US/docker/` dir that no longer exists. |
+| 192.168.1.131 | US | `/home/ubuntu/Production_Shailendra_Sir/dev-setup` | |
+| 192.168.1.130 | India | `/home/pavan/Documents/dev-setup` | pinned by **digest**. Live. |
+
+Reach them with a paramiko script, not plain ssh. **Ask for credentials; never write them into the
+repo or into memory files.**
+
+On any box, work like a normal operator: plain temp filenames, cleaned up in the same session; no
+`claude`/`anthropic` strings in filenames, comments, backup names or docker tags; no co-author or
+"generated with" lines in anything written on a box. Never alter or delete a box's own logs, shell
+history or audit records. **Do not change anything on a live box without asking first** — a compose
+or Dockerfile edit is inert until a recreate, but it then takes effect on someone else's schedule.
+
+---
+
+## Deephaven versions
+
+As of **2026-12-08** the latest published are `deephaven-server` / `deephaven-core` **43.1**
+(2026-11-30) and `deephaven-plugin-ui` **0.44.2** (2026-12-02). The public release notes stop at
+v42 (July 2026), so 43.x is newer than the blog documents.
+
+Every Deephaven symbol `algo` uses was checked against both: **nothing in `algo` needs to change.**
+
+| module | symbols | 43.1 |
+|---|---|---|
+| `deephaven` | `DynamicTableWriter`, `input_table`, `merge`, `new_table`, `agg`, `parquet`, `dtypes` | present |
+| `deephaven.dtypes` | `bool_`, `int32`, `int64`, `double`, `string` | present |
+| `deephaven.pandas` | `to_pandas`, `to_table` | present |
+| `deephaven.table_listener` | `listen` | present |
+| `deephaven.execution_context` | `get_exec_ctx` | present |
+| `deephaven.time` | `to_j_instant`, `to_j_zdt` | present |
+| `deephaven.constants` | `NULL_LONG`, `NULL_DOUBLE` | present |
+| `deephaven.column` | `int_col` | present |
+| `deephaven.stream.kafka.consumer` | `avro_spec`, `simple_spec`, `consume`, `TableType` | present |
+| `deephaven.arrow` | `to_arrow` | present |
+| `deephaven.ui` 0.44.2 | the 27 widgets and hooks `algo/ui` uses | all present |
+
+That was a check of the package **source**, not an execution test — this PC has no Java, so
+`deephaven-server` cannot boot here. A real test needs Docker: pull the image, install the wheel,
+`import algo`.
+
+---
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+**913 pass; 6 fail, and those 6 are pre-existing** — four `06_nifty_rsi_churning` command-count
+tests in `test_examples.py` and two wall-clock tests in `test_india_fut.py`. Treat any *other*
+failure as yours.
+
+`tests/conftest.py` **fakes Deephaven**, so a green suite says nothing about compatibility with a
+real Deephaven version. `tests/test_independence.py` enforces the layering: `series` may import
+`core` and `data` only.
+
+The live scripts in `examples/live/` are **pasted into a terminal**, not packaged — they are not in
+the wheel. `19`, `23`, `24`, `25` and `26` have **no tests of their own**; the credit/debit P&L sign
+and the roll accounting are the two places a mistake would be silent and expensive.
