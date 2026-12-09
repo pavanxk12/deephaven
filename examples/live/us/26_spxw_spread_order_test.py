@@ -24,11 +24,22 @@
 # never fills, nothing is sold and nothing is open. If leg 2 never fills, you hold a long option -- a small defined
 # debit. Every step prints, so you can line it up against the engine's own log (infra/logs/<pf>_<time>.log).
 #
-# IT ALSO ANSWERS THE ONE QUESTION 24 CANNOT ANSWER BY ITSELF. 24 sizes every exit from orders_trade's fill_quantity
-# while sending QTY in LOTS, and whether the engine reports lots or UNITS (lots x lot size) is a property of the engine
-# that is written down nowhere. SPX options have a lot size of 100, so it matters. This tool prints the RAW fill number
-# against the lots ordered and says which it concluded -- a fill can never exceed what was ordered, so filled > ordered
-# proves it. This engine takes and reports LOTS, which is what 24 assumes, and this tool confirms that on every first fill.
+# IT ALSO SETTLES THE ONE QUESTION 24 CANNOT SETTLE BY ITSELF, and the answer turned out not to be a constant. 24 sizes
+# every exit from orders_trade's fill_quantity while sending QTY in LOTS, so whether the engine counts in lots or in
+# exchange quantity (lots x lot size) decides every close. SPXW's lot size is 100, so being wrong is a 100x order.
+#
+#   MEASURED on 192.168.1.150 on 2026-12-08, off the hft.orders.trade topic. SAME TOOL, SAME qty=1, ADJACENT STRIKES:
+#       token 11656, 1 lot ordered  ->  original_volume 100, fill_quantity 100     counting in QUANTITY
+#       token 11655, 1 lot ordered  ->  original_volume   1, fill_quantity   1     counting in LOTS
+#
+#   So there is NO safe constant, and the master's lot size is not the answer either -- it is 100 for both tokens. Assuming
+#   lots sent a close for 100 lots against a 1-lot position (it escaped only because the chase expired unfilled); assuming
+#   quantity would send 1 // 100 = 0 and silently leave the position OPEN.
+#
+# SO THE UNIT IS MEASURED, PER PORTFOLIO, FROM THE ENGINE'S OWN ECHO: we ordered N lots, original_volume says what the
+# exchange received, and the ratio is the quantity-per-lot factor that fill_quantity is also in. learn_unit() records it on
+# each portfolio's first fill and prints what it found -- that print IS the test result, and it is the first thing to read
+# after a fire. Every close is additionally CLAMPED to the lots ordered, so a wrong unit can never multiply an order.
 #
 # IT IS NOT A STRATEGY. No filters, no straddle series, no VT, no automatic exit, no time exit. It fires when you tell
 # it to and sits there until you close it. One spread at a time.
@@ -93,6 +104,8 @@ def run_spxw_spread_order_test():
     state = {"pos": None, "user": None}             # one spread at a time
     filled = {}                                     # pf -> the REAL net filled quantity, from orders_trade, AS REPORTED (raw)
     ordered = {}                                    # pf -> the LOTS its order asked for: what the unit inference compares against
+    pf_unit = {}                                    # pf -> the QUANTITY PER LOT the engine actually used on it, learned from
+                                                    # original_volume on its first fill. See lots_filled.
     pf_side = {}                                    # pf -> the side that OPENS exposure on it (1 bought, 2 sold), so closing fills SUBTRACT
     pf_token = {}                                   # pf -> its token (an unsubscribe needs both)
     chase = {}                                      # pf -> {token, side, qty, price, tries, last, forced, kind}
@@ -118,8 +131,8 @@ def run_spxw_spread_order_test():
 
     def lot_of(token):
         """The contract's LOT SIZE (the multiplier) from the master's `lot` column, i.e. the contract file's LotSize. 0 when it is not
-        known. It is needed ONLY to turn point figures into cash: QTY, orders_trade's fill_quantity and every exit are all in LOTS on
-        this engine, so nothing is ever divided by it here."""
+        known. SPXW is 100. Needed for TWO things: to turn point figures into cash, and to convert orders_trade's RAW QUANTITY back
+        into lots -- see lots_filled. Never hardcoded: it is read per token, because it is a property of the contract."""
         token = int(token)
         if not _lots:
             try:
@@ -136,29 +149,55 @@ def run_spxw_spread_order_test():
 
 
     def lots_filled(pf, token):
-        """A portfolio's confirmed fills. THE US ENGINE REPORTS fill_quantity IN LOTS -- the same unit QTY is sent in -- so nothing is
-        converted and this is the identity. It stays a named function because every caller means "in lots", and because India is the
-        OTHER WAY ROUND: its engine converts the lot count into exchange quantity, so india/25 has to divide by the lot size."""
-        return filled.get(pf, 0)
+        """A portfolio's confirmed fills AS LOTS -- the unit every order is sent in, and the only unit any caller here means.
+
+        THE UNIT IS MEASURED PER PORTFOLIO, NOT ASSUMED. Both assumptions have now been wrong on this engine, on the same box,
+        in the same tool, on adjacent strikes:
+
+            2026-12-08, token 11656, 1 lot ordered -> original_volume 100, fill_quantity 100     (quantity)
+            2026-12-08, token 11655, 1 lot ordered -> original_volume   1, fill_quantity   1     (lots)
+
+        Treating it as lots sent a close at 100 lots for a 1-lot position; treating it as quantity would send a close at 0 lots
+        (1 // 100) and leave the position open. So neither constant is safe, and `lot_of()` is not the answer either -- it is 100
+        for both of those tokens.
+
+        What IS reliable is the engine's own echo: we ordered N lots and `original_volume` says what the exchange received. Their
+        ratio is the quantity-per-lot factor THIS portfolio is using, and fill_quantity is in those same units. learn_unit() records
+        it from the first fill of each portfolio, which arrives in the same row as the original_volume it is derived from. Until it
+        is known the factor is 1 (fills are taken at face value) -- the direction that can only ever UNDER-state what is open, never
+        send a multiplied order."""
+        raw = filled.get(pf, 0)
+        unit = pf_unit.get(pf) or 1
+        return int(raw // unit) if unit > 1 else raw
 
     _said_lots = set()
 
-    def check_order_lots(pf, ovol):
-        """`original_volume` is the order AS THE EXCHANGE SAW IT. We send QTY in LOTS and read fills as lots, so the two must agree.
-        One line per portfolio either way -- this is a test tool, so it says what it saw rather than only complaining."""
+    def learn_unit(pf, ovol):
+        """Work out, from the engine's own echo, how many quantity units it is counting per lot ON THIS PORTFOLIO.
+
+        `original_volume` is the order AS THE EXCHANGE RECEIVED IT and `ordered[pf]` is the lots we asked for, so their ratio is the
+        factor. 1 means the engine is counting in lots; the contract's lot size means it is counting in exchange quantity. This is a
+        test tool, so it prints what it found either way -- that print IS the test result."""
         o, want = int(ovol or 0), ordered.get(pf, 0)
         if pf in _said_lots or o <= 0 or want <= 0:
             return
         _said_lots.add(pf)
         lot = lot_of(pf_token.get(pf, 0))
-        if o == want:
-            print(f"{STRATEGY}: PF {pf} original_volume {o} equals the {want} lot(s) ordered -- this engine takes and reports LOTS, "
-                  f"so no conversion is needed, which is what 24 assumes.")
+        unit, rem = divmod(o, want)
+        if rem or unit < 1:
+            print(f"{STRATEGY}: *** PF {pf} original_volume {o} is not a whole multiple of the {want} lot(s) ordered. The unit "
+                  f"cannot be worked out, so fills are taken at face value and a close may be the wrong size. CHECK IT BY HAND "
+                  f"before closing. ***")
+            return
+        pf_unit[pf] = unit
+        if unit == 1:
+            print(f"{STRATEGY}: PF {pf} original_volume {o} = the {want} lot(s) ordered -- this portfolio is counting in LOTS "
+                  f"(lot size {lot or 'unknown'} is NOT applied), so fills are used as they come.")
         else:
-            print(f"{STRATEGY}: *** PF {pf} original_volume {o} but {want} lot(s) were ordered"
-                  + (f" (lot size {lot}; {want} x {lot} = {want * lot})" if lot > 1 else "")
-                  + ". This engine is NOT in lots, so 24 -- which reads fills as lots and sizes every exit from them -- would be "
-                    "wrong by that factor. Fix 24 before trading it. ***")
+            print(f"{STRATEGY}: PF {pf} original_volume {o} = {want} lot(s) x {unit} -- this portfolio is counting in EXCHANGE "
+                  f"QUANTITY" + (f" ({unit} matches the master's lot size)" if unit == lot else
+                                 f" (NOTE: {unit} does NOT match the master's lot size of {lot or 'unknown'})")
+                  + ", so every fill is divided by it before a close is sized.")
 
     fill_val = {}                                   # pf -> [sum(qty * raw fill_price), sum(qty)] over its OPENING fills only
 
@@ -331,8 +370,8 @@ def run_spxw_spread_order_test():
         if legs is None:
             return None
         qty = int(qty)
-        if qty < 1:
-            print("qty must be at least 1 lot")
+        if qty < 0:
+            print("qty must be at least 0 lot")
             return None
         lot = lot_of(legs["buy_token"])
         buy_px, sell_px = last_px.get(legs["buy_token"]), last_px.get(legs["sell_token"])
@@ -557,7 +596,11 @@ def run_spxw_spread_order_test():
             if pf_in is None or pos[f"{which}_closed"] or pos[f"exit_{which}"] is not None:
                 continue
             token = pos[f"{which}_token"]
-            qty = lots_filled(pf_in, token)
+            qty = min(lots_filled(pf_in, token), ordered.get(pf_in, 0) or pos["qty"])
+            if qty > 0 and qty != lots_filled(pf_in, token):      # CLAMPED to what was ordered: a close can never ask for more than
+                print(f"{STRATEGY}: *** the {which} leg's fills read as {lots_filled(pf_in, token)} lot(s) but only "
+                      f"{ordered.get(pf_in, 0) or pos['qty']} were ordered, so the close is held to the lots ordered. The fill "
+                      f"unit on this portfolio is wrong -- do not trade 24 until the learn_unit line above is understood. ***")
             if qty <= 0:
                 pos[f"{which}_closed"] = True
                 print(f"{STRATEGY}: the {which} leg shows no confirmed fill, so there is nothing to close on it")
@@ -727,7 +770,7 @@ def run_spxw_spread_order_test():
         """orders_trade. Two things depend on it, and both are why 24 cannot work without it:
              * a confirmed fill on the BUY leg is what releases LEG 2;
              * every closing order is SIZED from these fills.
-        The raw number is printed as it arrives, with the real average fill price, and check_order_lots() confirms the unit."""
+        The number is printed as it arrives, and learn_unit() measures what unit it is in before anything is sized from it."""
         ch = update.added(["PF", "buy_sell", "fill_quantity", "fill_price", "original_volume"])
         if ch is None:
             return
@@ -746,7 +789,7 @@ def run_spxw_spread_order_test():
             print(f"{STRATEGY}: FILL on PF {pf}: {'bought' if int(bs) == 1 else 'sold'} {q} (RAW) -> net {filled[pf]} "
                   f"against {ordered.get(pf, 0)} lot(s) ordered")
             if tok is not None:
-                check_order_lots(pf, ovol)                      # confirms the lots convention 24 depends on
+                learn_unit(pf, ovol)                            # MUST come before `got`: it is what makes the next line's unit right
             got = lots_filled(pf, tok) if tok is not None else filled[pf]
             c = chase.get(pf)
             if c is not None and got >= c["qty"] > 0:
@@ -792,8 +835,10 @@ def run_spxw_spread_order_test():
     # ---- by hand ---------------------------------------------------------------------------------------------------------
     def spread_status():
         pos = state["pos"]
-        print(f"{STRATEGY}: fills are read as LOTS (this engine's convention); original_volume is confirmed against the lots "
-              f"ordered on each portfolio's first fill.")
+        print(f"{STRATEGY}: QTY goes out in LOTS (qty=1 is ONE lot). What fill_quantity comes back in is MEASURED per "
+              f"portfolio from original_volume, not assumed -- this engine has been seen doing both. Units so far: "
+              + (", ".join(f"PF {k} x{v}" for k, v in sorted(pf_unit.items())) or "none learned yet")
+              + ". Every close is clamped to the lots ordered.")
         if pos is None:
             print(f"   nothing open. spread(\"SPXW\", \"PE\", buy_off=-1, sell_off=+1, dry=True) to see what it would do.")
             return
@@ -860,7 +905,7 @@ def run_spxw_spread_order_test():
           "then the same call with dry=False to really send it.  spread_status()  spread_close()  spread_stop()\n"
           "LEG 1 IS ALWAYS THE BUY, and LEG 2 is sent only once leg 1's fills are confirmed.\n"
           "Every order is a chased LimitOrder and every close is a NEW portfolio -- this engine has no squareup.\n"
-          "Every first fill confirms original_volume against the lots ordered -- what 24's exit sizing rests on.")
+          "qty is in LOTS. The unit fills come back in is MEASURED from original_volume per portfolio -- read that line after a fire.")
 
 
 run_spxw_spread_order_test()

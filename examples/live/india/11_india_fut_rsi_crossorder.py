@@ -48,7 +48,6 @@ def run_meanrevert():
 
     from algo import current
     from algo.comms.nats_service import NO_SERVICE
-    from algo.ui.filters import PF_PER_USER             # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
     from algo.core.timeframe import parse_timeframe
 
     import algo.series.absolute as absolute_module                 # the installed library crashes on a day file with a null Symbol (a token the master did not know, in an end-of-day save):
@@ -65,45 +64,31 @@ def run_meanrevert():
     
     def _params(section):
         """Every USER INPUT value of this script, from params.ini, section [section]. Values are Python
-        literals: numbers, strings, True/False/None, lists, tuples, dicts, and dict(a=1) -- no other call is
-        accepted, so a params.ini can never run anything. A value that is not a literal is kept as text, which
-        is how a time like 15:45 survives for _ptime(). '#' is NOT an inline comment here, so a value keeps any
-        '#' it contains; put comments on their own line.
+        literals (ast.literal_eval): numbers, strings, True/False/None, lists, tuples, dicts. A value that is
+        not a literal is kept as text, which is how a time like 15:45 survives for P.time(). '#' is NOT an
+        inline comment here, so a value keeps any '#' it contains; put comments on their own line.
         init.py exec()s this script, so __file__ may not exist: the file is looked for in $ALGO_PARAMS, then
         the container's strategies folder, then beside this script, then the working directory."""
         import ast, configparser, os
     
-        def value_of(n):
-            """One parsed node as a value. Literals, and dict(a=1) because the scripts already spelled some
-            settings that way. Any other call, name or operator is refused, so nothing in a params.ini runs."""
-            if isinstance(n, ast.Constant):
-                return n.value
-            if isinstance(n, ast.Dict):
-                return {value_of(k): value_of(v) for k, v in zip(n.keys, n.values)}
-            if isinstance(n, ast.List):
-                return [value_of(x) for x in n.elts]
-            if isinstance(n, ast.Tuple):
-                return tuple(value_of(x) for x in n.elts)
-            if isinstance(n, ast.Set):
-                return {value_of(x) for x in n.elts}
-            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
-                v = value_of(n.operand)                                # -2000, -0.1 ...
-                return -v if isinstance(n.op, ast.USub) else +v
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict" and not n.args:
-                return {kw.arg: value_of(kw.value) for kw in n.keywords}
-            raise ValueError(f"not a literal: {ast.dump(n)[:60]}")
-    
-        def literal(text):
-            return value_of(ast.parse(text.strip(), mode="eval").body)
-    
-        here = globals().get("__file__")
-        for path in (os.environ.get("ALGO_PARAMS", ""),
-                     "/app/scripts/strategies/" + _INI_NAME,
-                     os.path.join(os.path.dirname(os.path.abspath(here)), _INI_NAME) if here else "",
-                     _INI_NAME):
-            if path and os.path.isfile(path):
-                break
-        else:
+        def _lit(text):
+            """A Python literal, also allowing dict(a=1, b=2) -- the shape the scripts already used. No other
+            call is accepted, so a params.ini can never run anything."""
+            class _D(ast.NodeTransformer):
+                def visit_Call(self, n):
+                    self.generic_visit(n)
+                    if isinstance(n.func, ast.Name) and n.func.id == "dict" and not n.args:
+                        return ast.Dict([ast.Constant(kw.arg) for kw in n.keywords], [kw.value for kw in n.keywords])
+                    raise ValueError("only dict(...) may be called in a value")
+            tree = _D().visit(ast.parse(text.strip(), mode="eval"))
+            return ast.literal_eval(ast.fix_missing_locations(tree))
+        _here = globals().get("__file__")
+        cands = [os.environ.get("ALGO_PARAMS", ""),
+                 "/app/scripts/strategies/" + _INI_NAME,
+                 os.path.join(os.path.dirname(os.path.abspath(_here)), _INI_NAME) if _here else "",
+                 _INI_NAME]
+        path = next((p for p in cands if p and os.path.isfile(p)), None)
+        if path is None:
             raise FileNotFoundError(f"{_INI_NAME} not found: looked at $ALGO_PARAMS, /app/scripts/strategies/, "
                                     f"beside this script, and {os.getcwd()}")
         cfg = configparser.ConfigParser(inline_comment_prefixes=None, interpolation=None)
@@ -112,29 +97,35 @@ def run_meanrevert():
             cfg.read_file(fh)
         if not cfg.has_section(section):
             raise KeyError(f"{path}: no section [{section}]; it has {cfg.sections()}")
-        out = {}
-        for key, text in cfg.items(section):
-            text = text.strip()
-            try:
-                out[key] = literal(text)
-            except (ValueError, SyntaxError, TypeError):
-                out[key] = text                                        # a time like 15:45, or plain text
-        print(f"{section}: {len(out)} parameters from {path}")
-        return out
     
-    def _ptime(P, key):
-        """A HH:MM or HH:MM:SS value from params.ini as a datetime.time."""
-        from datetime import time as _t
-        parts = [int(x) for x in str(P[key]).strip().split(":")]
-        if not 2 <= len(parts) <= 3:
-            raise ValueError(f"params.ini: {key} = {P[key]!r} is not HH:MM")
-        return _t(*parts)
+        class _P(dict):
+            path, section = "", ""
+            def __missing__(self, k):
+                raise KeyError(f"{self.path} [{self.section}]: {k} is not set")
+            def time(self, k):
+                """A HH:MM or HH:MM:SS value as a datetime.time."""
+                from datetime import time as _t
+                parts = [int(x) for x in str(self[k]).strip().split(":")]
+                if not 2 <= len(parts) <= 3:
+                    raise ValueError(f"{self.path} [{self.section}]: {k} = {self[k]!r} is not HH:MM")
+                return _t(*parts)
+    
+        out = _P()
+        out.path, out.section = path, section
+        for k, v in cfg.items(section):
+            v = v.strip()
+            try:
+                out[k] = _lit(v)
+            except (ValueError, SyntaxError, TypeError):
+                out[k] = v                                             # a time like 15:45, or plain text
+        return out
     
     # =============================== USER INPUT ===============================
     # Every value below is read from params.ini in this folder, section [meanrevert].
     # Change a number there, not here; this block only names what the script needs.
     PARAMS_SECTION = "meanrevert"
     P = _params(PARAMS_SECTION)
+    print(f"{P.section}: {len(P)} parameters from {P.path}")
     
     USER = P["USER"]
     STRATEGY = P["STRATEGY"]
@@ -162,8 +153,8 @@ def run_meanrevert():
     ONE_ENTRY_PER_STOCK = P["ONE_ENTRY_PER_STOCK"]
     QTY = P["QTY"]
     ENGINE = P["ENGINE"]
-    WINDOW = (_ptime(P, "WINDOW_START"), _ptime(P, "WINDOW_END"))
-    EXIT_AT = _ptime(P, "EXIT_AT")
+    WINDOW = (P.time("WINDOW_START"), P.time("WINDOW_END"))
+    EXIT_AT = P.time("EXIT_AT")
     MAX_PORTFOLIOS = P["MAX_PORTFOLIOS"]
     UNSUB_AFTER_S = P["UNSUB_AFTER_S"]
     TICK_EXITS = P["TICK_EXITS"]
@@ -237,10 +228,6 @@ def run_meanrevert():
     bars = {t: {} for t in symbol_of}                              # token -> {5-minute bar number: the last 1-minute close inside it}: what the RSI is computed from
     last_px = {}                                                   # token -> the latest 1-minute close
     position = {}                                                  # token -> {side, entry, qty, pf, state}   state: entering | open | exiting
-    filled = {}                                                    # pf -> the REAL net filled quantity, from orders_trade, in the units the exchange reports
-    pf_side = {}                                                   # pf -> the side that OPENED the portfolio (1 BUY, 2 SELL). Fills are NETTED against it, so the
-                                                                   # closing fills of a squareup (ours, or an operator's from the console) SUBTRACT instead of adding
-    trade_listener = [None]                                        # [handle] for orders_trade; None until it is up (it may not be in the session yet)
     traded_in_zone = {}                                            # token -> the zone it was traded in: no second trade until the RSI has left it
     entered = set()                                                # tokens already entered by this script: with ONE_ENTRY_PER_STOCK they are not entered again
     last_fail = {}
@@ -362,22 +349,14 @@ def run_meanrevert():
 
     # ---- the indicator: Wilder's RSI ------------------------------------------------------------------------------------------------
     def rsi(values, n=RSI_N):
-        """RSI of the last closes, or None until there are n + 1 of them.
-        Wilder smoothing written as the weighted sum it is, instead of a Python loop over the bars: it is an EWMA with
-        alpha = 1/n, so each step multiplies the running average by (n - 1) / n and adds the newest move / n. The bar k
-        steps after the seed therefore carries ((n - 1) / n) ** (steps - k) / n, and the seed itself carries
-        ((n - 1) / n) ** steps. Same numbers to the last bit as the loop; about five times less work, which matters
-        because this runs once per symbol per bar on Deephaven's update thread."""
-        v = np.asarray(values, dtype=float)
-        if v.size <= n:
+        """RSI of the last closes, or None until there are n + 1 of them."""
+        if len(values) <= n:
             return None
-        d = np.diff(v)
+        d = np.diff(np.asarray(values, dtype=float))
         up, down = np.where(d > 0, d, 0.0), np.where(d < 0, -d, 0.0)
-        decay = (n - 1) / n
-        steps = v.size - 1 - n                                     # smoothing steps after the seed; 0 when there are exactly n + 1 closes
-        w = decay ** np.arange(steps - 1, -1, -1) / n              # each post-seed move's weight, oldest first: the newest carries 1/n, the one before it decay/n ...
-        avg_up = up[:n].mean() * decay ** steps + up[n:] @ w
-        avg_down = down[:n].mean() * decay ** steps + down[n:] @ w
+        avg_up, avg_down = up[:n].mean(), down[:n].mean()
+        for u, v in zip(up[n:], down[n:]):
+            avg_up, avg_down = (avg_up * (n - 1) + u) / n, (avg_down * (n - 1) + v) / n
         if avg_down == 0:
             return 100.0 if avg_up > 0 else 50.0
         return 100.0 - 100.0 / (1.0 + avg_up / avg_down)
@@ -600,7 +579,6 @@ def run_meanrevert():
         live.add(a["pf"])
         entered.add(token)
         position[token] = {"side": side, "entry": last_px[token], "qty": QTY, "pf": a["pf"], "state": "entering", "trailing": False, "lock": None}
-        pf_side[a["pf"]] = side                                    # so on_trade can net this portfolio's fills
         tick_track(token, True)
         print(f"{symbol_of[token]}: {'BUY' if side == 1 else 'SELL'} {QTY} lot(s) at {last_px[token]:g} on PF {a['pf']}")
         send_entry(a["pf"], token, side, QTY).add_done_callback(lambda f: settled(token, "enter", f))
@@ -690,43 +668,10 @@ def run_meanrevert():
         for token in list(position):
             leave(token, "exit_all")
 
-    def on_trade(update, is_replay):
-        """orders_trade: token, buy_sell, fill_quantity, fill_price, response_order_number, PF, activity_time. Its PF is wire-level
-        (USER * PF_PER_USER + the book's pf, so 41004 is user 4's book pf 1004), converted back before matching. DISPLAY ONLY: the exit
-        of this script is a `squareup`, which closes whatever the engine really holds, so no quantity decision depends on this."""
-        ch = update.added(["PF", "buy_sell", "fill_quantity"])
-        if ch is None:
-            return
-        for wire_pf, bs, qty in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"]):
-            pf = int(wire_pf) - USER * PF_PER_USER
-            if pf in pf_side:
-                q = int(qty)
-                filled[pf] = filled.get(pf, 0) + (q if int(bs) == pf_side[pf] else -q)
-
-    def start_trade_listener(attempt=1):
-        """orders_trade is a plain console table, not a service's own, so it may not be in the session yet when this script starts.
-        Keep looking in the background rather than giving up: until it is found, status() says so instead of showing a wrong number."""
-        table = globals().get("orders_trade")
-        if table is None:
-            if attempt <= 60:                                      # about ten minutes of looking, then one line and no more
-                t = threading.Timer(10.0, start_trade_listener, (attempt + 1,))
-                t.daemon = True
-                t.start()
-            else:
-                print(f"{STRATEGY}: orders_trade never arrived; status() shows the ORDERED quantity, not the filled one")
-            return None
-        try:
-            from deephaven.table_listener import listen
-            trade_listener[0] = listen(table, on_trade, do_replay=False)
-            print(f"{STRATEGY}: following orders_trade -- status() shows the real filled quantity")
-        except Exception as e:
-            print(f"{STRATEGY}: could not follow orders_trade ({e}); status() shows the ORDERED quantity")
-        return trade_listener[0]
-
     def status():
         print(f"{STRATEGY}: sending {'ON' if algo_sending(STRATEGY) else 'OFF'}, {len(position)} open position(s), baskets {', '.join(f'{n} ({len(m)})' for n, m in BASKETS.items())}")
         for token, p in position.items():
-            print(f"   {symbol_of[token]:16} {'LONG' if p['side'] == 1 else 'SHORT'} {p['qty']} lot(s) ordered, filled {filled.get(p['pf'], 0) if trade_listener[0] else '?'} entry {p['entry']:g} now {last_px.get(token, float('nan')):g} PF {p['pf']} {p['state']}")
+            print(f"   {symbol_of[token]:16} {'LONG' if p['side'] == 1 else 'SHORT'} {p['qty']} lot(s) entry {p['entry']:g} now {last_px.get(token, float('nan')):g} PF {p['pf']} {p['state']}")
         ready = sum(1 for t in symbol_of if rsi(closes(t)) is not None)
         print(f"   RSI is ready for {ready} of {len(symbol_of)} stocks ({RSI_BAR} bars, {RSI_N + 1} needed)")
         print("   signals: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none yet"))
@@ -734,11 +679,7 @@ def run_meanrevert():
     tick_start()
     listener = watch("candles", on_candle, owner=STRATEGY)         # follows the table if candles are restarted; pasting again replaces this listener
 
-    start_trade_listener()                                         # real fill tracking for status(), retried in the background if orders_trade is late
-
     def stop():
-        if trade_listener[0] is not None:
-            trade_listener[0].stop()
         listener.stop()
         if tick_state:
             tick_state[1].stop()

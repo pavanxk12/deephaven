@@ -1,6 +1,8 @@
 # INDIA "OVERSOLD BOUNCE" BULL CALL SPREAD + CrossOrder: a plain script (functions, no class). Paste in the India server's
 # terminal after the services are up (init.py). It needs the straddle running WITH ITS VT COLUMNS -- straddle_start(0, vt=True),
-# which the script sends itself if nothing is running -- and vt_refresh() to have built the variance clock before the open.
+# which the script sends itself, running vt_refresh() first to build the variance clock. If a straddle is already running
+# WITHOUT the VT columns it is restarted with them (they cannot be added to a running series) -- and anything else that
+# listens to straddle_series must then be pasted again, because the table is replaced. The script says so when it happens.
 #
 #   The idea          an underlying that has been sold off, with its straddle cheap and NOT being bid: buy the bounce with a BULL
 #                     CALL SPREAD (defined risk -- the most it can lose is the net premium paid). Long CE one strike above the
@@ -199,14 +201,47 @@ def run_dipbounce():
     registry_connect()                                             # ... and the portfolio registry. Neither starts anything.
     algo_start(USER, STRATEGY)                                     # its book (portfolio numbers) and its own sending switch, which starts OFF
 
-    if current().get("straddle") is None:                          # the Synthetic/V filters come from the straddle series: start it here (it builds the whole day from the candles first)
+    def start_straddle_with_vt(n, symbols=None):
+        """straddle_start(n, vt=True), with the variance clock built first.
+
+        vt_refresh() is what writes the clock and the strike steps that the VT column is computed from, and
+        straddle_start(vt=True) only READS whatever it last wrote: start the series before it has run and the VT
+        column exists but is EMPTY on every row, so the VT gate refuses every entry and the reason is not obvious.
+        It is run here even though the day sequence (day_auto / init.py) runs it too -- it is idempotent, the daily
+        part costs about a second, and the rho part rebuilds itself only when it has gone stale."""
         try:
-            straddle_start(STRADDLE_N, vt=True)                 # vt=True: the VT gate below reads the straddle series own VT column
+            vt_refresh()                                           # prints what it built; a failure is not fatal, VT is then weak or empty and says so
+        except Exception as e:
+            print(f"{STRATEGY}: vt_refresh() failed ({e}); the straddle is still started with vt=True, but VT may be empty -- run vt_refresh() by hand")
+        straddle_start(n, symbols=symbols, vt=True)             # vt=True: the VT gate below reads the straddle series own VT column
+
+    straddle_svc = current().get("straddle")
+    straddle_cfg = getattr(straddle_svc, "cfg", None)
+    if straddle_svc is None:                                       # the Synthetic/V filters come from the straddle series: start it here (it builds the whole day from the candles first)
+        try:
+            start_straddle_with_vt(STRADDLE_N)
             print(f"{STRATEGY}: the straddle was not running: straddle_start({STRADDLE_N}, vt=True) sent from here (it needs the candles WITH the options; it is stopped by the end-of-day step)")
         except Exception as e:
             print(f"{STRATEGY}: the straddle could not be started ({e}); nothing can be entered until it runs: straddle_start({STRADDLE_N}, vt=True), with the options in the candles")
+    elif getattr(straddle_cfg, "vt", None) is None:
+        # Running, but WITHOUT the VT columns: they cannot be added to a series that is already going, so it is
+        # restarted with them. Nothing is lost by that -- a straddle rebuilds the whole day from the candles when it
+        # starts -- but the TABLE is replaced, so anything already listening to straddle_series (13, 23, ...) must be
+        # pasted again afterwards. That is why this says so loudly instead of doing it quietly.
+        n = max(int(getattr(straddle_cfg, "expiries", 1) or 1) - 1, STRADDLE_N)     # keep at least the expiries it already covered
+        symbols = list(straddle_cfg.symbols) if getattr(straddle_cfg, "symbols", None) else None
+        try:
+            straddle_stop()
+            start_straddle_with_vt(n, symbols)
+            print(f"{STRATEGY}: *** the straddle was running WITHOUT its VT columns, which cannot be added to a running "
+                  f"series, so it was restarted: straddle_start({n}, symbols={symbols}, vt=True). The straddle_series "
+                  f"TABLE is a new one now -- PASTE ANY OTHER STRATEGY THAT LISTENS TO IT AGAIN (13, 23, ...), or it is "
+                  f"watching a table that no longer updates. ***")
+        except Exception as e:
+            print(f"{STRATEGY}: the straddle is running WITHOUT its VT columns and the restart failed ({e}); nothing can "
+                  f"be entered until it runs with them: straddle_stop() then straddle_start({n}, vt=True)")
     else:
-        print(f"{STRATEGY}: the straddle is already running, its Synthetic/V are used as they are")
+        print(f"{STRATEGY}: the straddle is already running with its VT columns, its Synthetic/V/VT are used as they are")
 
     # ---- the nearest option expiry (fixed for the day: this is what straddle_series and `strikes()` are both read against) -------------
     def setup(name):

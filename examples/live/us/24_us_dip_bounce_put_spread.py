@@ -341,7 +341,9 @@ def run_dipbounce_put_us():
     filled = {}                                                    # pf -> the REAL net filled quantity, from orders_trade
     pf_side = {}                                                   # pf -> the side that OPENS exposure on it (2 a short PE, 1 a long PE), so closing fills SUBTRACT
     pf_token = {}                                                  # pf -> the token it trades: release() needs both, and the chase entry is gone by then
-    pf_ordered = {}                                                # pf -> the LOTS its order asked for: check_order_lots() compares original_volume with it
+    pf_ordered = {}                                                # pf -> the LOTS its order asked for: learn_unit() divides original_volume by it
+    pf_unit = {}                                                   # pf -> the QUANTITY PER LOT the engine actually counted in on it, MEASURED from
+                                                                   # original_volume on its first fill. See lots_filled -- it is not a constant.
     chase = {}                                                     # pf -> {token, side, qty, price, tries, kind, forced, last}: a resting LimitOrder being re-priced
     pending_entry = {}                                             # name -> {legs, deadline}: the filters passed, waiting for the LONG leg's spread before anything is sent
     pending_short = {}                                             # name -> {qty, deadline}: the long leg has FILLED, waiting for the short leg's spread (then forced)
@@ -569,12 +571,16 @@ def run_dipbounce_put_us():
     _lot_src = [""]
 
     def lot_of(token):
-        """The contract's LOT SIZE (the multiplier: 100 for SPX options), from the master's own option rows -- the `lot` column, which
+        """The contract's LOT SIZE (the multiplier: 100 for SPXW options), from the master's own option rows -- the `lot` column, which
         both markets fill from the contract file's `LotSize` (algo/core/config.py CONTRACT_COLUMNS; US does not override it).
 
         0 when it is NOT KNOWN, which is a real possibility: a contract file without a LotSize column leaves `lot` NaN for every row.
         0 rather than 1 on purpose -- 1 would silently claim "lots and units are the same number", which is the dangerous direction,
-        and a cash figure worked out with a lot size of 1 would be silently wrong by the real multiplier."""
+        and a cash figure worked out with a lot size of 1 would be silently wrong by the real multiplier.
+
+        It is used to show risk in CASH, and as a sanity check on the fill unit learn_unit() measures -- NOT as the divisor itself.
+        The engine has been seen counting fills both in lots and in quantity on contracts with the same lot size, so this cannot
+        decide the unit. Read per token, never hardcoded."""
         token = int(token)
         if not _lots:
             try:
@@ -607,29 +613,54 @@ def run_dipbounce_put_us():
         return (v[0] / v[1]) / div if div else None
 
     def lots_filled(pf, token):
-        """A portfolio's confirmed fills. THE US ENGINE REPORTS fill_quantity IN LOTS -- the same unit QTY is sent in -- so there is
-        nothing to convert, and this is the identity. It stays a named function because every caller means "in lots", and because the
-        India side is the OTHER WAY ROUND: its engine converts the lot count into exchange quantity, so india/19, 23 and 25 must
-        divide by the lot size. Do not copy that here, and do not copy this there.
+        """A portfolio's confirmed fills AS LOTS -- the unit every order is sent in, and the only unit any caller here means.
 
-        check_order_lots() watches `original_volume` on every fill and says so loudly if that convention ever stops holding."""
-        return filled.get(pf, 0)
+        THE UNIT IS MEASURED PER PORTFOLIO, NOT ASSUMED. Both constants have now been wrong on this engine, on the same box, in
+        the same tool, on ADJACENT STRIKES:
+
+            2026-12-08, token 11656, 1 lot ordered -> original_volume 100, fill_quantity 100     counting in QUANTITY
+            2026-12-08, token 11655, 1 lot ordered -> original_volume   1, fill_quantity   1     counting in LOTS
+
+        Reading those as lots sent a close for 100 lots against a 1-lot position (it cost nothing only because the chase expired
+        unfilled). Reading them as quantity would size that second close at 1 // 100 = 0 and leave the position silently OPEN.
+        `lot_of()` cannot arbitrate: it is 100 for both tokens.
+
+        What IS reliable is the engine's own echo. We ordered N lots; `original_volume` is what the exchange received; their ratio
+        is the quantity-per-lot factor THIS portfolio is counting in, and `fill_quantity` is in those same units. learn_unit()
+        records it from each portfolio's first fill -- the same row the original_volume comes in on, so it is always known before
+        this is used. Until it is known the factor is 1, which can only UNDER-state what is open, never multiply an order.
+
+        leg_open_qty() clamps the result to the lots ordered on top of this. Both guards stay."""
+        raw = filled.get(pf, 0)
+        unit = pf_unit.get(pf) or 1
+        return int(raw // unit) if unit > 1 else raw
 
     _said_lots = set()
 
-    def check_order_lots(pf, ovol):
-        """`original_volume` is the order AS THE EXCHANGE SAW IT. We send QTY in LOTS and read fills as lots, so the two must agree.
-        One line per portfolio, and only when they do NOT -- silence means the convention holds."""
+    def learn_unit(pf, ovol):
+        """Work out, from the engine's own echo, how many quantity units it counted per lot ON THIS PORTFOLIO.
+
+        `original_volume` is the order AS THE EXCHANGE RECEIVED IT; `pf_ordered[pf]` is the lots we asked for. The ratio is the
+        factor every fill on this portfolio is in. 1 means it is counting lots; the contract's lot size means it is counting
+        exchange quantity. This engine has been seen doing both, so it is measured every time, per portfolio, and never assumed.
+
+        Silent when it works out cleanly and the factor is the expected 1 or lot size -- it only speaks when something needs a
+        human, because this runs on every first fill of a live strategy."""
         o, want = int(ovol or 0), pf_ordered.get(pf, 0)
         if pf in _said_lots or o <= 0 or want <= 0:
             return
         _said_lots.add(pf)
-        if o != want:
-            lot = lot_of(pf_token.get(pf, 0))
-            print(f"{STRATEGY}: *** PF {pf} original_volume {o} but {want} lot(s) were ordered"
-                  + (f" (lot size {lot}; {want} x {lot} = {want * lot})" if lot > 1 else "")
-                  + ". This engine is NOT reporting in lots after all, so every exit sized from fills is wrong by that factor. "
-                    "Stop and check before trading further. ***")
+        lot = lot_of(pf_token.get(pf, 0))
+        unit, rem = divmod(o, want)
+        if rem or unit < 1:
+            print(f"{STRATEGY}: *** PF {pf} original_volume {o} is not a whole multiple of the {want} lot(s) ordered, so the "
+                  f"fill unit cannot be worked out. Fills are taken at face value and every exit of this portfolio is clamped "
+                  f"to the lots ordered, but CHECK THIS POSITION BY HAND. ***")
+            return
+        pf_unit[pf] = unit
+        if unit not in (1, lot):
+            print(f"{STRATEGY}: *** PF {pf} is counting {unit} quantity per lot (original_volume {o} / {want} lot(s)), which is "
+                  f"neither 1 nor the master's lot size of {lot or 'unknown'}. Exits are sized on {unit}; check it by hand. ***")
 
     def best_price(token, order_side):
         b, a = best.get(token, (0, 0))
@@ -1051,8 +1082,9 @@ def run_dipbounce_put_us():
     def leg_open_qty(leg):
         """What of this leg is really open, IN LOTS: its entry's own confirmed fills, less whatever an earlier exit of it already closed.
         CLAMPED to the lots that were actually ordered -- a close can never ask for more than was sent. On a short put spread an
-        over-sized close does not flatten the position, it OPENS the opposite one, so the bound is worth keeping even though fills
-        and orders are in the same unit here and the arithmetic should not be able to exceed it."""
+        over-sized close does not flatten the position, it OPENS the opposite one, so this bound is the last line of defence and is
+        NOT redundant: the unit fills arrive in is MEASURED per portfolio by learn_unit(), and if that measurement is ever wrong or
+        has not arrived yet, this is what stops a multiplied order reaching the engine. Keep it."""
         if leg["pf"] is None:                                      # never sent (the short leg, before the long has filled): nothing open
             return 0
         got = lots_filled(leg["pf"], leg["token"]) - leg.get("closed", 0)
@@ -1408,7 +1440,7 @@ def run_dipbounce_put_us():
                 v[1] += q
             tok = pf_token.get(pf)
             if tok is not None:
-                check_order_lots(pf, ovol)                          # warns if the engine ever stops reporting in lots
+                learn_unit(pf, ovol)                                # MUST precede `got`: it is what makes the next line's unit right
             got = lots_filled(pf, tok) if tok is not None else filled[pf]                # LOTS: every qty below was ordered in lots
             c = chase.get(pf)                                       # the fills say this order is done, so stop chasing it HERE: chase_check
             if c is not None and got >= c["qty"] > 0:               # makes the same check, but only when the next tick reaches it -- and
@@ -1597,15 +1629,15 @@ def run_dipbounce_put_us():
     except Exception as e:
         print(f"{STRATEGY}: the straddle_series backfill failed ({e}); today's open/range tracking starts from the first live point instead")
 
-    for name in state:                                             # the lot size is needed only to show risk in CASH: QTY, the
-        try:                                                       # fills and every exit are all in LOTS on this engine
+    for name in state:                                             # the lot size is shown for CASH risk and as a cross-check on
+        try:                                                       # the fill unit; the unit itself is measured per portfolio
             tbl = strikes(name, expiry=0, type="PE", show=False)
             lot = lot_of(int(tbl.iloc[len(tbl) // 2]["token"])) if tbl is not None and len(tbl) else 0
         except Exception:
             lot = 0
-        print(f"{name}: lot size {lot if lot else 'NOT KNOWN (' + _lot_src[0] + ')'}. QTY, orders_trade's fill_quantity and every "
-              f"exit are all in LOTS on this engine, so nothing is converted; the lot size only turns the point figures into cash"
-              + ("." if lot else ", which is all that is lost here."))
+        print(f"{name}: lot size {lot if lot else 'NOT KNOWN (' + _lot_src[0] + ')'}. QTY is sent in LOTS. The unit "
+              f"orders_trade reports fill_quantity in is MEASURED on each portfolio's first fill from original_volume -- this "
+              f"engine has been seen counting both lots and quantity -- and every exit is clamped to the lots ordered.")
 
     tick_start()
     straddle_listener = watch("straddle_series", on_straddle, owner=STRATEGY)

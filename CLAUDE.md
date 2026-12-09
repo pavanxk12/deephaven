@@ -20,12 +20,35 @@ job ends at the wheel in `deploy/ALGO/`.
 port it to the India scripts. When touching shared code (`algo/ui/console.py`, `controls.py`,
 `bridge.py`, `automation.py`), check the India side for side effects before shipping.
 
-**4. Fills are reported in different units per market.** This has bitten us.
+**4. Orders go out in LOTS. The unit fills come back in is NOT a constant — measure it.**
+This has now bitten us three times, in every direction.
 
-| | order `QTY` | `orders_trade.fill_quantity` | so |
-|---|---|---|---|
-| India (CrossOrder) | **lots** | **exchange qty** — 1 NIFTY lot = 65 | **divide by the lot size** |
-| US (LimitOrder) | **lots** | **lots** | no conversion |
+| | order `QTY` | `orders_trade.fill_quantity` |
+|---|---|---|
+| India (CrossOrder) | **lots** | **exchange qty** — 1 NIFTY lot = 65, consistently |
+| US (LimitOrder) | **lots** | **either** — see below |
+
+On 2026-12-08 the US engine on 150 gave both answers in the same tool, same `qty=1`, on **adjacent
+SPXW strikes**:
+
+```
+token 11656   1 lot ordered -> original_volume 100   fill_quantity 100     counting QUANTITY
+token 11655   1 lot ordered -> original_volume   1   fill_quantity   1     counting LOTS
+```
+
+Both have lot size 100, so **`master.opt["lot"]` cannot tell you which it is.** Assuming lots sent a
+close for 100 lots against a 1-lot position; assuming quantity would size that second close at
+`1 // 100 = 0` and leave it silently open.
+
+**So derive the factor per portfolio from the engine's own echo:** you ordered N lots,
+`original_volume` is what the exchange received, `original_volume / N` is the factor, and
+`fill_quantity` is in those units. That is `learn_unit()` in `24`/`26`; it runs on each portfolio's
+first fill, before the fill is used. Default the factor to 1 when unknown — that under-states what is
+open rather than multiplying an order — **and clamp every closing order to the lots ordered as well.**
+Two guards, because one of them has already failed.
+
+The lot size is still needed — for cash risk, and as a cross-check on the measured factor — but it is
+**not** the divisor.
 
 Lot sizes: NIFTY **65**, SPXW **100** — but **never hardcode them.** Read `LotSize` from
 `master.opt["lot"]` (`CONTRACT_COLUMNS` in `algo/core/config.py`; US does not override the key).
