@@ -124,7 +124,7 @@ def test_nothing_is_kept_between_calls_but_the_cache_and_there_is_no_thread_or_l
     for _ in range(3):
         s.absolute("pct_open", "intraday", "ABC", 5)
     assert threading.active_count() == before and set(vars(s)) <= {"clock", "source", "cache", "max_age", "iv_max_age", "min_valid", "today_bars", "today_iv", "_now", "_days_cache", "baskets", "today_bars_many", "today_iv_many", "contract_of_today",
-                              "today_v", "today_v_many"}      # the volume / turnover series readers
+                              "today_v", "today_v_many", "today_expiry"}      # the volume / turnover series readers
 
 
 # ---- the Deephaven readers (the tables are faked) -----------------------------------------------------------------------------------------------------

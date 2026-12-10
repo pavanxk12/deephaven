@@ -552,6 +552,23 @@ def test_intradte_warms_the_cycle_days_and_nothing_else(weekly):
     assert sorted({d for (_, _, d) in s.cache._d}) == ["2026-02-26", "2026-03-05", "2026-03-12"]     # the three cycle days, not the last three days
 
 
+def test_intradte_for_a_straddle_value_uses_the_weekly_option_expiry_when_the_future_is_monthly(tmp_path):
+    """NIFTY: the future is monthly, the options weekly. A straddle V/IV is priced off the OPTION expiry, so each week is its own cycle --
+    with the future's expiry the four weeks would collapse into one month and only one day would be compared."""
+    monthly = "NIFTY 31MAR26 FUT"
+    for exp, days in WEEKLY.items():
+        for day in days:
+            write_candles(tmp_path, day, [(monthly, 0, 25000, 1), (monthly, 10, 25100, 1)])
+            write_straddle(tmp_path, day, [("NIFTY", exp, "09:25:02", IV_OF[day])])
+    s = dte_service(tmp_path)
+    r = s.absolute("iv", "intradte", "NIFTY", 3, now=99.0)
+    assert r.dates == ["2026-02-26", "2026-03-05", "2026-03-12"] and r.n_valid == 3
+    s2 = dte_service(tmp_path, dict(today_expiry=lambda und, day: date(2026, 3, 24)))     # today's expiry from the live series
+    assert s2.absolute("iv", "intradte", "NIFTY", 3, now=99.0).dates == ["2026-02-26", "2026-03-05", "2026-03-12"]
+    assert s.warm("iv", "intradte", ["NIFTY"], 3) == 1
+    assert sorted({d for (_, _, d) in s.cache._d}) == ["2026-02-26", "2026-03-05", "2026-03-12"]
+
+
 def test_intradte_is_refused_by_relative_which_reads_no_earlier_day(weekly):
     s = dte_service(weekly)
     with pytest.raises(ValueError, match="intradte"):

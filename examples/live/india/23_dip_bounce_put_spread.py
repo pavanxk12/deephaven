@@ -1,4 +1,4 @@
-# INDIA "OVERSOLD BOUNCE" PUT CREDIT SPREAD + CrossOrder: a plain script (functions, no class). Paste in the India server's
+# INDIA "OVERSOLD BOUNCE" PUT CREDIT SPREAD + MultiCross: a plain script (functions, no class). Paste in the India server's
 # terminal after the services are up (init.py). It needs the straddle running WITH ITS VT COLUMNS -- straddle_start(0, vt=True),
 # which the script sends itself if nothing is running -- and vt_refresh() to have built the variance clock before the open.
 #
@@ -39,13 +39,16 @@
 #                                 money.  The roll does NOT wait for the filters: the position follows the index down.  The roll
 #                                 leg itself nets about zero -- what it does is stop the short strike going deep in the money,
 #                                 which is what turned this book from a loss into a profit.
-#                       target    +TARGET_PCT of the credit taken, on every TICK of either leg.  None = off.
-#                       stop      -STOP_PCT of the credit taken, with the usual trail if TRAIL_TRIGGER_PCT is set.  None = off.
-#                       time      EXIT_AT (15:10): the automation is stopped the way algo_stop does it (pause, square up, a
-#                                 minute later unsubscribe every portfolio, then the script stops).  No entry is made after it.
-#   The order         TWO NEW portfolios per trade (one per leg), each ONE `subscribe` with the CrossOrder fields:
-#                     {"strategyname": "CrossOrder", "TOKEN": <the PE>, "SIDE": 1|2, "QTY": n lots, "SERVERCODE": 26286, ...}
-#                     The SHORT leg is sent SIDE 2 (sell) and the LONG leg SIDE 1 (buy): this is a CREDIT spread.
+#                       target    +TARGET_PCT of the credit, as the plugin's M2M_TARGET (rupees).  None = off.
+#                       stop      -STOP_PCT of the credit, as the plugin's M2M_LIMIT; the trail (TRAIL_TRIGGER_PCT) RAISES that
+#                                 limit by an apply from here, never lowers it.  None = off.
+#                       time      EXIT_AT (15:10): every position squared up, every portfolio unsubscribed, then the script stops.
+#                     The VT exit and the roll send a `squareup`; the plugin buys the short back first, then sells the long.
+#   The order         ONE NEW portfolio per trade, ONE `subscribe` to MultiCross:
+#                     {"strategyname": "MultiCross", "TOKEN1": <long PE>, "SIDE1": 1, "QTY1": 1, "TOKEN2": <short PE>,
+#                      "SIDE2": 2, "QTY2": 1, "QTY": lots, "M2M_LIMIT": -Rs or 0, "M2M_TARGET": Rs or 0, "PRICE_DIV": 100, ...}
+#                     Leg 1 (the LONG PE, the anchor) is worked passively at the bid; leg 2 (the SHORT PE, a hedge) is crossed
+#                     only for what leg 1 has filled, so the short is never bigger than the long.
 #   Needs             the master; the candles for the FUTURES (the straddle is built from them); the straddle running with
 #                     vt=True; vt_refresh() run before the open; and saved straddle_<day>.parquet files reaching back far enough
 #                     for V_CYCLES expiry cycles (absolute_warm() preloads them).
@@ -59,6 +62,7 @@
 # it (square it up from the console).
 
 def run_dipbounce_put():
+    import math
     import queue
     import threading
     import time
@@ -178,6 +182,9 @@ def run_dipbounce_put():
     FEED_TABLE = P["FEED_TABLE"]
     FAIL_COOLDOWN_S = P["FAIL_COOLDOWN_S"]
     LEG_FILL_WAIT_S = P["LEG_FILL_WAIT_S"]
+    TRAIL_MIN_STEP_RS = P.get("TRAIL_MIN_STEP_RS", 100)     # the trail re-applies M2M_LIMIT only when the floor rises by this many rupees
+    TRAIL_MIN_GAP_S = P.get("TRAIL_MIN_GAP_S", 5.0)        # at least this many seconds between two trail applies
+    CLOSE_WAIT_S = P.get("CLOSE_WAIT_S", 120.0)             # stop(): how long to wait for the squared-up positions to be seen flat
     # ==========================================================================
 
     if not (0 <= PCTILE_MAX <= 100) or not (0 <= V_RANGE_MAX <= 1) or not (0 <= SYNTH_RANGE_MAX <= 1):
@@ -262,7 +269,6 @@ def run_dipbounce_put():
         }
 
     state = {}                                                     # underlying name -> setup() dict, plus the live tracking fields below
-    filled = {}                                                    # pf -> the REAL net filled quantity, from orders_trade
 
     # ---- fills come back in QTY (units), NOT lots ---------------------------------------------------------------------
     # The India engine reports orders_trade.fill_quantity in the EXCHANGE's quantity: one NIFTY lot fills as 65, not as 1.
@@ -289,25 +295,6 @@ def run_dipbounce_put():
                 print(f"{STRATEGY}: the lot sizes could not be read from the master ({e})")
         return _lots.get(token, 0)
 
-    def lots_filled(pf, token):
-        """A portfolio's confirmed fills AS LOTS -- the unit orders are sent in, so the only unit worth comparing."""
-        raw = filled.get(pf, 0)
-        lot = lot_of(token)
-        return raw if lot <= 1 else int(raw // lot)
-    fill_val = {}                                                  # pf -> [sum(qty * raw fill_price), sum(qty)] over OPENING fills only
-
-    def avg_fill(pf, token):
-        """The quantity-weighted average price a leg's OPENING fills REALLY went through at, in rupees, from orders_trade's own
-        `fill_price`. That is the execution price; feed_price() is only a last-trade guess taken BEFORE the order went out, and the
-        difference is a systematic bias in the denominator of every %-of-entry exit (measured on 130: 0.10 on a 44.65 credit).
-        Raw in the table, so the contract's divisor is applied here. None until something has filled."""
-        v = fill_val.get(pf)
-        if not v or v[1] <= 0:
-            return None
-        div = divisor_of(token)
-        return (v[0] / v[1]) / div if div else None
-
-    pf_side = {}                                                   # pf -> the side that OPENED that leg (2 the short PE, 1 the long PE), so closing fills SUBTRACT
     trade_listener = [None]                                        # [handle] for orders_trade; None until it is up
     for name in UNDERLYINGS:
         info = setup(name)
@@ -520,44 +507,18 @@ def run_dipbounce_put():
                   f"{VT_MAX}, Synthetic {st['last_synth_range_pos']:.2f} and V {st['last_range_pos']:.2f} of today's range, V percentile "
                   f"{r_v.pctile:.0f} of {r_v.n_valid} sessions)")
 
-    # ---- the orders ------------------------------------------------------------------------------------------------------------------
-    def cross_order(token, side, qty):
-        return {**ENGINE, "TOKEN": int(token), "SIDE": int(side), "QTY": int(qty)}
+    # ---- the orders: ONE MultiCross portfolio per trade ------------------------------------------------------------------------------
+    # leg 1 (the ANCHOR) is the LONG PE, BUY, worked passively by the plugin; leg 2 (a HEDGE) is the SHORT PE, SELL, which the plugin
+    # only crosses for the share of the long that has really filled -- so the short is never bigger than the long, without this script
+    # having to release it.  The plugin also holds the STOP (M2M_LIMIT, signed) and the TARGET (M2M_TARGET), both in rupees, and squares
+    # up by itself: shorts bought back first, the long sold after.  What stays here: the entry, the TRAIL (an apply that RAISES
+    # M2M_LIMIT, never lowers it), the VT exit, the ROLL, the time exit, and the unsubscribe.
+    def svc():
+        return current().get("nats") or NO_SERVICE
 
-    def send_leg(pf, token, side, qty):
-        svc = current().get("nats") or NO_SERVICE
-        return svc.send(pf, "subscribe", cross_order(token, side, qty), user=USER, client=STRATEGY)   # honours this strategy's own switch
-
-    def send_exit(pf):
-        svc = current().get("nats") or NO_SERVICE
-        return svc.squareup(pf, user=USER, client=STRATEGY)                 # the plugin's SquareUpEvent closes the position
-
-    live = set()                                                   # portfolios this script holds in the engine
+    live = set()                                                   # portfolios this script holds in the engine (open, closing, or waiting to be unsubscribed)
     at_limit_said = []
-
-    def release(pf, token):
-        try:
-            svc = current().get("nats") or NO_SERVICE
-            fut = svc.unsubscribe(pf, token, user=USER, client=STRATEGY)
-            fut.add_done_callback(lambda f: (live.discard(pf), at_limit_said.clear()))
-        except Exception as e:
-            print(f"{STRATEGY}: PF {pf} could not be unsubscribed ({e}); it keeps its slot until the stop")
-
-    def exit_reason(pos, move):
-        """Why `move` -- the SPREAD's P&L as a % of the CREDIT TAKEN -- should exit now, or None.  A credit spread makes money as it gets
-        CHEAPER, so move = (credit - what it is worth now) / credit.  These are the OPTIONAL tick exits: with TARGET_PCT and STOP_PCT both
-        None (the measured book) this never fires and the position is carried by the VT exit, the roll and the close."""
-        pos["peak"] = move if pos.get("peak") is None else max(pos["peak"], move)
-        if TARGET_PCT is not None and move >= TARGET_PCT:
-            return f"target {move:+.2f}%"
-        if TRAIL_TRIGGER_PCT is not None and pos["peak"] >= TRAIL_TRIGGER_PCT:
-            pos["trailing"] = True
-        if pos["trailing"]:
-            if move <= pos["peak"] - TRAIL_DROP_PCT:
-                return f"trail {move:+.2f}% (peak {pos['peak']:+.2f}%)"
-        elif STOP_PCT is not None and move <= -STOP_PCT:
-            return f"stop-loss {move:+.2f}%"
-        return None
+    pf_of = {}                                                     # pf -> underlying name, while its position is open or closing
 
     def divisor_of(token):
         """The contract's own divisor from the master (100 for NSE options), else the market's default."""
@@ -565,14 +526,8 @@ def run_dipbounce_put():
         return app.master.divisor_of.get(int(token)) or app.market.price_div
 
     def feed_price(token):
-        """A PE leg's current price straight from the live feed (fo_market_data), not candles: a one-off snapshot read, used only to get
-        the entry fill price at the moment a leg is sent (after that, on_tick keeps last_px current for the same token).
-
-        A SNAPSHOT of a live table, so it must NEVER be called from inside a table listener. Deephaven refuses to snapshot a
-        refreshing table from its own update-processing thread and raises "Previous values requested or inconsistent"; `exec_ctx`
-        supplies the query context but does not make that legal. A listener that raises is then DROPPED, so the strategy would
-        silently stop seeing the table it depends on. Hence the guard: this returns None rather than raising, and the callers treat
-        None as "no price yet" and skip."""
+        """A leg's current price straight from the live feed (fo_market_data), in rupees: a one-off snapshot, used only at the entry.
+        Never call it from inside a table listener (Deephaven refuses the snapshot there and drops the listener); None = no price."""
         feed = current().tables.get(FEED_TABLE) or globals().get(FEED_TABLE)
         if feed is None:
             return None
@@ -581,8 +536,7 @@ def run_dipbounce_put():
             with exec_ctx:
                 df = to_pandas(feed.where(f"token == {int(token)}").view(["ltp"]))
         except Exception as e:
-            print(f"{STRATEGY}: the feed price of token {token} could not be read ({e!r}); treated as 'no price yet'. If this "
-                  f"says 'Previous values requested or inconsistent', something called feed_price from inside a listener thread.")
+            print(f"{STRATEGY}: the feed price of token {token} could not be read ({e!r}); treated as 'no price yet'")
             return None
         if df.empty:
             return None
@@ -590,229 +544,237 @@ def run_dipbounce_put():
         div = divisor_of(token)
         return ltp / div if ltp > 0 and div else None
 
-    def manage_exit(name):
-        """The tick exits: the spread's move against the CREDIT taken, from the two legs' latest known fo_market_data prices."""
-        pos = state[name]["position"]
-        if pos is None or pos["state"] != "open":
-            return
-        if TARGET_PCT is None and STOP_PCT is None:
-            return                                                 # the measured book: the straddle-point exits carry it
-        short_px, long_px = last_px.get(pos["short_token"]), last_px.get(pos["long_token"])
-        if not short_px or not long_px or not pos["credit"]:
-            return
-        move = 100.0 * (pos["credit"] - (short_px - long_px)) / pos["credit"]
-        why = exit_reason(pos, move)
-        if why is not None:
-            leave(name, why)
+    def rupees(pos, pct):
+        """`pct` % of the position's basis (the credit per unit), in rupees over the whole position."""
+        return pct / 100.0 * pos["basis"] * pos["lot"] * pos["qty"]
+
+    def limit_int(x):
+        """A signed M2M_LIMIT in whole rupees.  The plugin reads 0 as OFF, so a floor that rounds to 0 is sent as -1 (break-even)."""
+        v = int(math.floor(x))
+        return -1 if v == 0 else v
+
+    def set_limits(pos):
+        """The plugin's stop and target, from STOP_PCT / TARGET_PCT of the basis.  None = 0 = off."""
+        pos["limit"] = limit_int(-rupees(pos, STOP_PCT)) if STOP_PCT else 0
+        pos["target"] = max(1, int(math.ceil(rupees(pos, TARGET_PCT)))) if TARGET_PCT else 0
+
+    def sub_payload(pos):
+        return {**ENGINE,
+                "TOKEN1": int(pos["long_token"]), "SIDE1": 1, "QTY1": 1,     # the anchor: BUY, worked passively
+                "TOKEN2": int(pos["short_token"]), "SIDE2": 2, "QTY2": 1,    # the hedge: SELL, only for what the long has filled
+                "QTY": int(pos["qty"]),                                      # sets of (1, 1) = lots per leg
+                "PRICE_DIV": int(divisor_of(pos["long_token"]) or 100),
+                "M2M_LIMIT": int(pos["limit"]), "M2M_TARGET": int(pos["target"])}
+
+    def send_limits(name, pos, why):
+        """Pause -> apply (M2M_LIMIT, M2M_TARGET) -> UnPause, back to back on the position's own portfolio lane."""
+        payload = {"M2M_LIMIT": int(pos["limit"]), "M2M_TARGET": int(pos["target"])}
+
+        async def job(call):
+            r = None
+            for cmd, pl in (("pause_unpause", {"Action": "Pause"}), ("apply", payload), ("pause_unpause", {"Action": "UnPause"})):
+                r = await call(cmd, pl)
+                if not bool(getattr(r, "ok", False)):
+                    return r
+            return r
+
+        def done(f):
+            try:
+                r = f.result()
+                ok, st = bool(getattr(r, "ok", False)), getattr(r, "status", r)
+            except Exception as e:
+                ok, st = False, repr(e)
+            print(f"{name}: PF {pos['pf']} M2M_LIMIT {payload['M2M_LIMIT']} / M2M_TARGET {payload['M2M_TARGET']} "
+                  + ("applied" if ok else f"NOT applied ({st}) -- the plugin keeps its previous limits") + f" ({why})")
+        svc().submit(pos["pf"], job, user=USER, client=STRATEGY, label="m2m").add_done_callback(done)
+
+    def release(pf, payload):
+        try:
+            fut = svc().send(pf, "unsubscribe", payload, user=USER, client=STRATEGY)
+            fut.add_done_callback(lambda f: (live.discard(pf), at_limit_said.clear()))
+        except Exception as e:
+            print(f"{STRATEGY}: PF {pf} could not be unsubscribed ({e}); it keeps its slot until the stop")
+
+    def m2m_now(pos):
+        """The position's M2M in rupees from its own fills and the legs' last ticks (LTP).  The plugin's own figure marks a long at the BID
+        and a short at the ASK, so it is a little lower than this one; the plugin's is the one its limits act on."""
+        total = 0.0
+        for tok in (pos["long_token"], pos["short_token"]):
+            div = divisor_of(tok) or 1
+            px = last_px.get(tok)
+            if pos["net"][tok] and not px:
+                return None
+            total += pos["cash"][tok] / div + pos["net"][tok] * (px or 0.0)
+        return total
+
+    def avg_open(pos, tok):
+        v = pos["open_val"][tok]
+        return (v[0] / v[1]) / (divisor_of(tok) or 1) if v[1] > 0 else None
 
     def untrack_legs(pos):
-        """Drop a closed position's leg tokens from tick routing (a later entry picks its own strikes again)."""
-        for tok in (pos["short_token"], pos["long_token"]):
+        for tok in (pos["long_token"], pos["short_token"]):
             leg_tokens.pop(tok, None)
             last_px.pop(tok, None)
-        tick_track((pos["short_token"], pos["long_token"]), False)
+        tick_track((pos["long_token"], pos["short_token"]), False)
 
-    def settled(name, leg, what, future):
+    def new_position(name, legs, entry_long, entry_short, lot, pf, extra):
+        s = state[name]
+        lt, st_ = legs["long_token"], legs["short_token"]
+        pos = {"pf": pf, "qty": s["qty"], "lot": lot,
+               "long_token": lt, "short_token": st_, "long_strike": legs["long_strike"], "short_strike": legs["short_strike"],
+               "entry_long": entry_long, "entry_short": entry_short,
+               "net": {lt: 0, st_: 0}, "cash": {lt: 0.0, st_: 0.0}, "open_val": {lt: [0.0, 0], st_: [0.0, 0]},
+               "state": "entering", "opened": False, "settled": False, "trailing": False, "peak": None, **extra}
+        pos["basis"] = basis_of(entry_long, entry_short)
+        set_limits(pos)
+        pos["payload"] = sub_payload(pos)
+        return pos
+
+    def subscribed(name, pos, future):
         try:
-            ok = bool(future.result().ok)
-            why = "" if ok else future.result().status
+            r = future.result()
+            ok, why = bool(r.ok), ("" if r.ok else r.status)
         except Exception as e:
             ok, why = False, repr(e)
-        st = state[name]
-        pos = st["position"]
-        if pos is None:
+        if ok:
+            print(f"{name}: PF {pos['pf']} subscribed to MultiCross -- the plugin is working the long leg")
             return
-        if what == "enter":
-            pos[f"{leg}_ok"] = ok
-            if not ok:
-                print(f"{name}: {leg} leg entry FAILED ({why})")
-                last_fail[name] = time.time()
-                if leg == "long":                                   # the LONG is leg 1: nothing was sold against it, so nothing can be
-                    st["position"] = None                           # naked and nothing is open. This is exactly why it goes first.
-                    live.discard(pos["pf_short"]); live.discard(pos["pf_long"])
-                    untrack_legs(pos)
-                else:                                               # the SHORT was refused while the long is already filled and held:
-                    pos["state"] = "open"                           # a lone long PE. Not naked, but not the trade -- close it.
-                    leave(name, "the short leg's entry was refused; the long leg is held alone and is closed")
-            elif pos.get("short_ok") and pos.get("long_ok"):
-                pos["state"] = "open"
-        elif ok:
-            pos[f"{leg}_closed"] = True
-            if pos.get("short_closed") and pos.get("long_closed"):
-                roll = bool(pos.get("roll"))
-                st["position"] = None
-                untrack_legs(pos)
-                if UNSUB_AFTER_S is not None:
-                    for tok, pf in ((pos["short_token"], pos["pf_short"]), (pos["long_token"], pos["pf_long"])):
-                        timer = threading.Timer(UNSUB_AFTER_S, release, (pf, tok))
-                        timer.daemon = True
-                        timer.start()
-                if roll and in_window() and algo_sending(STRATEGY):
-                    if enter(name):                                # the roll: straight back in around the NEW money, no filters
-                        count("rolled")
-                        print(f"{name}: rolled down into a fresh spread at the new money")
-                    else:
-                        print(f"{name}: the roll could not be re-entered; the book is flat and waits for the filters again")
-        else:
-            last_fail[name] = time.time()
-            print(f"{name}: {leg} leg exit FAILED ({why}); the position is still open, it is tried again")
+        print(f"{name}: the MultiCross subscribe on PF {pos['pf']} FAILED ({why}); nothing was sent to the market")
+        last_fail[name] = time.time()
+        if state[name]["position"] is pos:
+            state[name]["position"] = None
+            pf_of.pop(pos["pf"], None)
+            live.discard(pos["pf"])
+            untrack_legs(pos)
 
-    def enter(name):
-        """Pick the SHORT / LONG PE fresh off the current Synthetic (pick_legs), then send both legs: the short one SOLD, the long one
-        BOUGHT, so the spread is opened for a CREDIT.  True when they were sent (not necessarily filled yet); False when they were not."""
-        if len(live) + 2 > MAX_PORTFOLIOS:
-            if not at_limit_said:
-                at_limit_said.append(True)
-                print(f"{STRATEGY}: {len(live)} portfolios held (MAX_PORTFOLIOS {MAX_PORTFOLIOS}); no new entry until an exit has been "
-                      f"unsubscribed")
-            return False
-        legs = pick_legs(name)
-        if legs is None:
-            print(f"{name}: could not pick the PE strikes right now (no Synthetic, or not enough strikes either side of the money), no trade")
-            return False
-        s = state[name]
-        short_token, long_token = legs["short_token"], legs["long_token"]
-        if next_slot.get(short_token, 0) >= 100 or next_slot.get(long_token, 0) >= 100:
-            print(f"{name}: all 100 portfolios of the day are used on one of the legs, no trade")
-            return False
-        a_short = pf_assign(STRATEGY, short_token, short_token, name=f"{name} short PE", slot=next_slot.get(short_token, 0))
-        if not a_short:
-            return False
-        a_long = pf_assign(STRATEGY, long_token, long_token, name=f"{name} long PE", slot=next_slot.get(long_token, 0))
-        if not a_long:
-            return False
-        next_slot[short_token] = next_slot.get(short_token, 0) + 1
-        next_slot[long_token] = next_slot.get(long_token, 0) + 1
-        live.add(a_short["pf"]); live.add(a_long["pf"])
-        entry_short, entry_long = feed_price(short_token), feed_price(long_token)
-        if not entry_short or not entry_long:
-            print(f"{name}: no feed price yet for one of the legs, no trade")
-            live.discard(a_short["pf"]); live.discard(a_long["pf"])
-            return False
-        credit = entry_short - entry_long
-        if credit <= 0:
-            print(f"{name}: the spread is quoted at a DEBIT ({credit:+.2f}): the short strike is not above the long one in price, no trade")
-            live.discard(a_short["pf"]); live.discard(a_long["pf"])
-            return False
-        leg_tokens[short_token], leg_tokens[long_token] = name, name
-        last_px[short_token], last_px[long_token] = entry_short, entry_long
-        s["position"] = pos = {"pf_short": a_short["pf"], "pf_long": a_long["pf"], "qty": s["qty"],
-                               "short_token": short_token, "long_token": long_token,
-                               "short_strike": legs["short_strike"], "long_strike": legs["long_strike"],
-                               "entry_short": entry_short, "entry_long": entry_long, "credit": credit,
-                               "spot": float(s["last_synth"]), "width": legs["short_strike"] - legs["long_strike"],
-                               "state": "entering", "trailing": False, "peak": None, "roll": False,
-                               "short_ok": None, "long_ok": None, "short_sent": False}
-        pf_side[a_short["pf"]], pf_side[a_long["pf"]] = 2, 1       # so on_trade can net each leg's fills: the short PE is sold, the long bought
-        tick_track((short_token, long_token), True)
-        print(f"{name}: leg 1 of 2 -- BUY {s['qty']} lot(s) {legs['long_strike']:g} PE at {entry_long:g} on PF {a_long['pf']}. The "
-              f"{legs['short_strike']:g} PE is SOLD only once this has FILLED (PF {a_short['pf']} is reserved for it). Quoted net "
-              f"CREDIT {credit:+.2f} on a {pos['width']:g} pt width, so the worst case is {pos['width'] - credit:.2f} pts; "
-              f"Synthetic {pos['spot']:.0f}")
-        send_leg(a_long["pf"], long_token, 1, s["qty"]).add_done_callback(lambda f: settled(name, "long", "enter", f))
-        t = threading.Timer(LEG_FILL_WAIT_S, long_fill_timeout, (name, a_long["pf"]))
-        t.daemon = True
-        t.start()
-        return True
-
-    def send_short(name):
-        """LEG 2: SELL the short PE, now that the long one is CONFIRMED FILLED. Called from on_trade, so it runs the moment the fills
-        land. The spread is legged in on purpose: until the long PE is really held, selling the short would leave a NAKED SHORT PUT,
-        which on expiry day is the one thing this structure exists to avoid.
-
-        The cost is that the credit is not locked in at the signal -- the short goes out at whatever it is worth now. If the spread has
-        inverted in the meantime, selling would open it for a DEBIT, so the long is closed instead and no short is sent."""
-        pos = state[name]["position"]
-        if pos is None or pos["short_sent"] or pos["state"] not in ("entering", "open"):
+    def entry_timeout(name, pos):
+        """The plugin had LEG_FILL_WAIT_S to fill the whole spread.  If it has not, square up: the plugin cancels what is working and closes
+        whatever filled (short first).  Nothing can be naked meanwhile -- the hedge is never sold beyond the long's fills."""
+        if state[name]["position"] is not pos or pos["settled"] or pos["state"] != "entering":
             return
-        short_px = last_px.get(pos["short_token"]) or pos["entry_short"]
-        long_px = last_px.get(pos["long_token"]) or pos["entry_long"]
-        if short_px and long_px and short_px - long_px <= 0:
-            pos["short_sent"] = True                               # nothing will be sent on it; mark it so the exit does not wait
-            pos["short_ok"] = False
-            pos["state"] = "open"
-            print(f"{name}: the {pos['short_strike']:g} PE is now worth no more than the long one ({short_px:g} vs {long_px:g}): "
-                  f"selling it would open the spread for a DEBIT. No short is sent; the long leg is closed instead.")
-            leave(name, "the spread inverted before the short leg could be sold")
-            return
-        pos["short_sent"] = True
-        pos["credit"] = short_px - pos["entry_long"]               # the credit really taken, against the long's own entry
-        print(f"{name}: leg 2 of 2 -- the long {pos['long_strike']:g} PE has filled, SELL {pos['qty']} lot(s) "
-              f"{pos['short_strike']:g} PE at {short_px:g} on PF {pos['pf_short']} (net CREDIT {pos['credit']:+.2f})")
-        send_leg(pos["pf_short"], pos["short_token"], 2, pos["qty"]).add_done_callback(
-            lambda f: settled(name, "short", "enter", f))
-
-    def settle_entry(name):
-        """Both legs are confirmed filled: replace the pre-trade ESTIMATES with the real execution prices, and with them the CREDIT
-        that every %-of-credit exit is measured against. Printed once, so the real credit is in the log beside the quoted one."""
-        pos = state[name]["position"]
-        if pos is None or pos.get("settled"):
-            return
-        s_px = avg_fill(pos["pf_short"], pos["short_token"])
-        l_px = avg_fill(pos["pf_long"], pos["long_token"])
-        if not s_px or not l_px:
-            return
-        pos["settled"] = True
-        was = pos["credit"]
-        pos["entry_short"], pos["entry_long"] = s_px, l_px
-        pos["credit"] = s_px - l_px
-        print(f"{name}: both legs filled -- sold {pos['short_strike']:g} at {s_px:g}, bought {pos['long_strike']:g} at {l_px:g}, so "
-              f"the REAL credit is {pos['credit']:+.2f} (quoted {was:+.2f}, {pos['credit'] - was:+.2f} of legging-in slip). Every "
-              f"%-of-credit exit is measured against the real one from here.")
-        if pos["credit"] <= 0:
-            print(f"{name}: WARNING -- the spread actually opened for a DEBIT ({pos['credit']:+.2f}). It is defined-risk either way, "
-                  f"but there is no credit to decay: consider closing it with dipput_exit_all().")
-
-    def long_fill_timeout(name, pf):
-        """The long leg never filled inside LEG_FILL_WAIT_S, so the short was never sent. Nothing is naked -- that is the whole point of
-        buying first -- but a long PE sitting there alone is not the trade either, so it is closed and the filters are waited for again."""
-        pos = state[name]["position"]
-        if pos is None or pos["pf_long"] != pf or pos["short_sent"]:
-            return
-        got, raw = lots_filled(pf, pos["long_token"]), filled.get(pf, 0)
-        pos["state"] = "open"
-        pos["short_sent"], pos["short_ok"] = True, False
-        if got >= pos["qty"] > 0:                                  # the market did its part: something on OUR side did not
-            print(f"{name}: the long leg FILLED IN FULL ({got} of {pos['qty']} lot(s) = {raw} qty) but the short was never sold "
-                  f"inside {LEG_FILL_WAIT_S}s. That is not a market problem -- the fill arrived and nothing acted on it. Look for "
-                  f"a listener error in the log. Closing the long leg.")
-        elif got > 0:
-            print(f"{name}: the long leg filled only {got} of {pos['qty']} lot(s) ({raw} qty) after {LEG_FILL_WAIT_S}s and the "
-                  f"short was never sold; closing the long leg rather than hold half a spread")
-        else:
-            print(f"{name}: the long leg did not fill at all inside {LEG_FILL_WAIT_S}s ({raw} qty); nothing was sold against it, "
-                  f"so nothing is open. Squaring up the long leg's portfolio and waiting for the filters again.")
-        leave(name, f"the long leg did not complete inside {LEG_FILL_WAIT_S}s")
+        full = pos["qty"] * pos["lot"]
+        print(f"{name}: the spread did not fill inside {LEG_FILL_WAIT_S}s (long {pos['net'][pos['long_token']]}/{full}, "
+              f"short {-pos['net'][pos['short_token']]}/{full} qty); squaring up whatever filled")
+        leave(name, f"the entry did not complete inside {LEG_FILL_WAIT_S}s")
 
     def leave(name, why):
         pos = state[name]["position"]
-        if pos is None or pos["state"] != "open":
+        if pos is None or pos["state"] == "exiting":
             return
         pos["state"] = "exiting"
-        if STOP_DAY_ON_PROFIT and not pos.get("roll") and not why.startswith("stop-loss"):
-            short_px, long_px = last_px.get(pos["short_token"]), last_px.get(pos["long_token"])
-            if short_px and long_px and pos["credit"]:
-                if pos["credit"] - (short_px - long_px) > 0:
-                    day_now()["won"] = True                        # closed green: no further entry today
-                    print(f"{STRATEGY}: {name} closed in profit -- no more entries today (STOP_DAY_ON_PROFIT)")
-        now_val = (last_px.get(pos["short_token"], float("nan")) - last_px.get(pos["long_token"], float("nan")))
-        sold = bool(pos.get("short_ok"))                           # whether the short PE was ever actually sold (leg 2 may never have gone)
-        print(f"{name}: {why}, closing ("
-              + (f"credit {pos['credit']:+.2f}, worth {now_val:+.2f} now, so {pos['credit'] - now_val:+.2f} pts" if sold
-                 else "the short leg was never sold, so only the long leg is held")
-              + ")")
-        if sold:                                                   # buy the SHORT back first: squaring the long first and then failing
-            send_exit(pos["pf_short"]).add_done_callback(lambda f: settled(name, "short", "exit", f))      # on the short would leave a
-        else:                                                      # naked short put, which is what this ordering exists to prevent
-            pos["short_closed"] = True                             # nothing was ever sold on it: it needs no exit
-        send_exit(pos["pf_long"]).add_done_callback(lambda f: settled(name, "long", "exit", f))
+        pos["why"] = why
+        m = m2m_now(pos)
+        print(f"{name}: {why} -- squareup on PF {pos['pf']} (the plugin buys the short back first)"
+              + (f", M2M about {m:+,.0f}" if m is not None else ""))
+        svc().squareup(pos["pf"], user=USER, client=STRATEGY).add_done_callback(lambda f: squared(name, pos, f))
 
-    # ---- tick exits: the spread's move, checked on every price tick of EITHER leg (the PE legs' only price source) ---------------------
-    tick_state = []                                                # [the table of open legs' tokens, the tick listener]
+    def squared(name, pos, future):
+        try:
+            r = future.result()
+            ok, why = bool(r.ok), ("" if r.ok else r.status)
+        except Exception as e:
+            ok, why = False, repr(e)
+        if not ok:
+            last_fail[name] = time.time()
+            pos["state"] = "open" if pos["settled"] else "entering"
+            print(f"{name}: the squareup of PF {pos['pf']} FAILED ({why}); the position is still open, it is tried again on the next exit")
+            return
+        pos["squared"] = True
+        check_flat(name, pos)
+
+    def check_flat(name, pos):
+        """Both legs back to zero after something filled -- whoever closed it (this script, the plugin's M2M limit or target, an
+        operator) -- or a squareup acknowledged on a portfolio that never filled at all: the trade is over."""
+        if state[name]["position"] is not pos:
+            return
+        flat = all(v == 0 for v in pos["net"].values())
+        if flat and (pos["opened"] or pos.get("squared")):
+            finish(name, pos)
+
+    def on_trade(update, is_replay):
+        """orders_trade: its PF is wire-level (USER * PF_PER_USER + the book's pf).  The fills are what this script knows of the position:
+        the plugin trades it, so every quantity here is the engine's real one (in exchange units -- one NIFTY lot is 65)."""
+        ch = update.added(["PF", "token", "buy_sell", "fill_quantity", "fill_price"])
+        if ch is None:
+            return
+        for wire_pf, tok, bs, qty, px in zip(ch["PF"], ch["token"], ch["buy_sell"], ch["fill_quantity"], ch["fill_price"]):
+            try:                                                   # NEVER let one row kill this listener: Deephaven drops a listener that raises
+                pf = int(wire_pf) - USER * PF_PER_USER
+                name = pf_of.get(pf)
+                if name is None:
+                    continue
+                pos = state[name]["position"]
+                tok = int(tok)
+                if pos is None or pos["pf"] != pf or tok not in pos["net"]:
+                    continue
+                q, p, buy = int(qty), float(px), int(bs) == 1
+                if q <= 0:
+                    continue
+                pos["net"][tok] += q if buy else -q
+                pos["cash"][tok] += (-q if buy else q) * p
+                if buy == (tok == pos["long_token"]) and p > 0:     # an OPENING fill: the long bought, the short sold
+                    v = pos["open_val"][tok]
+                    v[0] += p * q
+                    v[1] += q
+                pos["opened"] = True
+                full = pos["qty"] * pos["lot"]
+                if (not pos["settled"] and pos["state"] == "entering" and pos["net"][pos["long_token"]] >= full
+                        and pos["net"][pos["short_token"]] <= -full):
+                    settle_entry(name, pos)
+                check_flat(name, pos)
+            except Exception as e:
+                print(f"{STRATEGY}: a fill row could not be handled ({e!r}); the listener is kept alive")
+
+    def start_trade_listener(attempt=1):
+        """orders_trade may not be in the session yet when this script starts: keep looking in the background.  Without it this script
+        cannot see a fill, so it cannot tell when the plugin has closed a position -- it says so."""
+        table = globals().get("orders_trade")
+        if table is None:
+            if attempt <= 60:
+                t = threading.Timer(10.0, start_trade_listener, (attempt + 1,))
+                t.daemon = True
+                t.start()
+            else:
+                print(f"{STRATEGY}: orders_trade never arrived -- fills cannot be seen, so a position the plugin closes is never "
+                      f"noticed here. Square up from the console and restart the script.")
+            return None
+        try:
+            from deephaven.table_listener import listen
+            trade_listener[0] = listen(table, on_trade, do_replay=False)
+            print(f"{STRATEGY}: following orders_trade -- the position is tracked from the engine's own fills")
+        except Exception as e:
+            print(f"{STRATEGY}: could not follow orders_trade ({e})")
+        return trade_listener[0]
+
+    def manage_exit(name):
+        """On every tick of either leg: the TRAIL only (the stop and the target are the plugin's).  Once the move has reached
+        TRAIL_TRIGGER_PCT, the floor is peak - TRAIL_DROP_PCT; whenever it rises by TRAIL_MIN_STEP_RS rupees or more (and TRAIL_MIN_GAP_S
+        seconds have passed since the last one), the new floor is applied as the plugin's M2M_LIMIT.  It only ever goes UP."""
+        pos = state[name]["position"]
+        if pos is None or pos["state"] != "open" or TRAIL_TRIGGER_PCT is None:
+            return
+        lp, sp = last_px.get(pos["long_token"]), last_px.get(pos["short_token"])
+        if not lp or not sp or not pos["basis"]:
+            return
+        move = move_of(pos, lp, sp)
+        pos["peak"] = move if pos["peak"] is None else max(pos["peak"], move)
+        if pos["peak"] < TRAIL_TRIGGER_PCT:
+            return
+        pos["trailing"] = True
+        floor = limit_int(rupees(pos, pos["peak"] - TRAIL_DROP_PCT))
+        if pos["limit"] != 0 and floor < pos["limit"] + TRAIL_MIN_STEP_RS:
+            return
+        if time.time() - pos.get("last_trail", 0.0) < TRAIL_MIN_GAP_S:
+            return                                                 # too soon after the last apply: a later tick sends the higher floor
+        pos["last_trail"] = time.time()
+        old, pos["limit"] = pos["limit"], floor
+        send_limits(name, pos, f"trail: peak {pos['peak']:+.1f}%, floor {pos['peak'] - TRAIL_DROP_PCT:+.1f}% = Rs {floor:+,} (was {old:+,})")
+
+    # ---- ticks: the legs' prices (status, the trail) ------------------------------------------------------------------------------------
+    tick_state = []
 
     def on_tick(update, is_replay):
-        """Every price tick of a leg token with an open position (the engine filters the feed).  fo_market_data is a last_by("PF") table:
-        a token's first tick arrives as an added row, every one after that as a modified row -- both must be read."""
+        """Every price tick of a leg with an open position.  fo_market_data is a last_by table: first tick = added row, later = modified."""
         touched = set()
         for ch in (update.added(["token", "ltp"]), update.modified(["token", "ltp"])):
             if ch is None:
@@ -829,10 +791,9 @@ def run_dipbounce_put():
         for name in touched:
             manage_exit(name)
 
-    tick_jobs = queue.Queue()                                      # (token, add?) jobs for the one worker thread: Deephaven refuses an input-table edit from inside a listener
+    tick_jobs = queue.Queue()
 
     def tick_worker():
-        """Adds / removes the leg tokens of open positions, one at a time and in order, outside any listener."""
         while True:
             item = tick_jobs.get()
             if item is None:
@@ -846,115 +807,154 @@ def run_dipbounce_put():
                 with exec_ctx:
                     (tick_state[0].add if on else tick_state[0].delete)(new_table([int_col("token", [token])]))
             except Exception as e:
-                print(f"{STRATEGY}: tick exits: token {token} could not be {'added' if on else 'removed'} ({e})")
+                print(f"{STRATEGY}: ticks: token {token} could not be {'added' if on else 'removed'} ({e})")
 
     def tick_track(tokens, on):
-        """Add / remove the given leg tokens to the set whose ticks are followed. Only queued here: the worker does it."""
         if tick_state:
             for tok in tokens:
                 tick_jobs.put((int(tok), bool(on)))
 
     def tick_start():
-        """The ticks keep last_px current (so status() and the exit prints are real) and drive the OPTIONAL target/stop.  The VT exit and
-        the roll do not need them -- they are read off the straddle points -- so a failure here is a warning, not fatal, UNLESS a
-        TARGET_PCT or STOP_PCT is set, which the validation above already refuses without TICK_EXITS."""
         feed = globals().get(FEED_TABLE)
         if feed is None:
             raise RuntimeError(f"no table {FEED_TABLE!r} in this session: start the feed before pasting this script")
         from deephaven import dtypes, input_table
         from deephaven.table_listener import listen
         keys = input_table(col_defs={"token": dtypes.int32}, key_cols="token")
-        ticks = feed.where_in(keys, "token").where("ltp > 0").view(["token", "ltp"])      # in the engine: only the open legs' ticks come through
+        ticks = feed.where_in(keys, "token").where("ltp > 0").view(["token", "ltp"])
         old = current().shared.setdefault("tick_handles", {}).pop(STRATEGY, None)
         if old is not None:
-            old.stop()                                                                   # pasted again: the old listener goes
+            old.stop()
         handle = listen(ticks, on_tick)
         current().shared["tick_handles"][STRATEGY] = handle
         old_jobs = current().shared.setdefault("tick_workers", {}).pop(STRATEGY, None)
         if old_jobs is not None:
-            old_jobs.put(None)                                                           # pasted again: the old worker goes too
+            old_jobs.put(None)
         current().shared["tick_workers"][STRATEGY] = tick_jobs
         tick_state[:] = [keys, handle]
         threading.Thread(target=tick_worker, name=f"{STRATEGY}-tick-keys", daemon=True).start()
-        print(f"{STRATEGY}: the legs' prices are followed on every tick of {FEED_TABLE}"
-              + ("; target/stop are checked on them" if (TARGET_PCT is not None or STOP_PCT is not None)
-                 else "; no target/stop is set, so the VT exit, the roll and EXIT_AT are the only exits (the measured book)"))
+        print(f"{STRATEGY}: the legs' prices are followed on every tick of {FEED_TABLE} (status and the trail); the stop and the "
+              f"target are the plugin's own")
 
     stopping = []
 
     def time_stop():
-        print(f"{STRATEGY}: time exit {EXIT_AT:%H:%M}: pausing, squaring up and unsubscribing every portfolio, then stopping")
+        print(f"{STRATEGY}: time exit {EXIT_AT:%H:%M}: squaring up every position, unsubscribing every portfolio, then stopping")
         try:
             stop()
         except Exception as e:
             print(f"{STRATEGY}: the time exit could not stop the automation ({e}); run {STRATEGY}_stop() by hand")
 
-    # ---- by hand ---------------------------------------------------------------------------------------------------------------------
+    def basis_of(entry_long, entry_short):
+        return entry_short - entry_long                            # the CREDIT per unit
+
+    def move_of(pos, long_px, short_px):
+        return 100.0 * (pos["basis"] - (short_px - long_px)) / pos["basis"]   # % of the credit kept
+
+    sent_payloads = {}                                             # pf -> the subscribe payload (the unsubscribe sends it back)
+
+    def enter(name):
+        """Pick the SHORT / LONG PE fresh off the current Synthetic and send ONE MultiCross subscribe: leg 1 BUY the long (lower) PE, the
+        anchor; leg 2 SELL the short (higher) PE, the hedge, only ever as much as the long has filled.  True when it was sent."""
+        if len(live) + 1 > MAX_PORTFOLIOS:
+            if not at_limit_said:
+                at_limit_said.append(True)
+                print(f"{STRATEGY}: {len(live)} portfolios held (MAX_PORTFOLIOS {MAX_PORTFOLIOS}); no new entry until one is unsubscribed")
+            return False
+        legs = pick_legs(name)
+        if legs is None:
+            print(f"{name}: could not pick the PE strikes right now (no Synthetic, or not enough strikes either side of the money), no trade")
+            return False
+        long_token, short_token = legs["long_token"], legs["short_token"]
+        if next_slot.get(long_token, 0) >= 100:
+            print(f"{name}: all 100 portfolios of the day are used on the long leg, no trade")
+            return False
+        entry_long, entry_short = feed_price(long_token), feed_price(short_token)
+        if not entry_long or not entry_short:
+            print(f"{name}: no feed price yet for one of the legs, no trade")
+            return False
+        if entry_short - entry_long <= 0:
+            print(f"{name}: the spread is quoted at a DEBIT ({entry_short - entry_long:+.2f}): no trade")
+            return False
+        lot = lot_of(long_token)
+        if lot <= 0:
+            print(f"{name}: the lot size of token {long_token} is not in the master, so the rupee limits cannot be worked out: no trade")
+            return False
+        a = pf_assign(STRATEGY, long_token, long_token, name=f"{name} PE spread", slot=next_slot.get(long_token, 0))
+        if not a:
+            return False
+        next_slot[long_token] = next_slot.get(long_token, 0) + 1
+        pos = new_position(name, legs, entry_long, entry_short, lot, a["pf"],
+                           {"spot": float(state[name]["last_synth"]), "width": legs["short_strike"] - legs["long_strike"], "roll": False})
+        state[name]["position"] = pos
+        pf_of[pos["pf"]] = name
+        live.add(pos["pf"])
+        sent_payloads[pos["pf"]] = pos["payload"]
+        leg_tokens[long_token], leg_tokens[short_token] = name, name
+        last_px[long_token], last_px[short_token] = entry_long, entry_short
+        tick_track((long_token, short_token), True)
+        print(f"{name}: MultiCross PF {pos['pf']}: BUY {pos['qty']} lot(s) {legs['long_strike']:g} PE (~{entry_long:g}, anchor) / SELL "
+              f"{pos['qty']} lot(s) {legs['short_strike']:g} PE (~{entry_short:g}, hedge); quoted CREDIT {pos['basis']:+.2f} on a "
+              f"{pos['width']:g} pt width; Synthetic {pos['spot']:.0f}; plugin stop M2M_LIMIT {pos['limit']:+,} target "
+              f"M2M_TARGET {pos['target']:,} rupees (0 = off)")
+        svc().send(pos["pf"], "subscribe", pos["payload"], user=USER, client=STRATEGY).add_done_callback(
+            lambda f: subscribed(name, pos, f))
+        t = threading.Timer(LEG_FILL_WAIT_S, entry_timeout, (name, pos))
+        t.daemon = True
+        t.start()
+        return True
+
+    def settle_entry(name, pos):
+        """Both legs are fully filled: the REAL credit replaces the quoted one, and the plugin's stop/target are re-sent on it."""
+        pos["settled"] = True
+        pos["state"] = "open"
+        l_px, s_px = avg_open(pos, pos["long_token"]), avg_open(pos, pos["short_token"])
+        if not l_px or not s_px:
+            return
+        was = pos["basis"]
+        pos["entry_long"], pos["entry_short"] = l_px, s_px
+        pos["basis"] = basis_of(l_px, s_px)
+        print(f"{name}: both legs filled -- sold {pos['short_strike']:g} at {s_px:g}, bought {pos['long_strike']:g} at {l_px:g}: REAL "
+              f"credit {pos['basis']:+.2f} (quoted {was:+.2f})")
+        if pos["basis"] <= 0:
+            print(f"{name}: WARNING -- the spread opened for a DEBIT ({pos['basis']:+.2f}); the %-of-credit limits mean nothing. The "
+                  f"plugin keeps the quoted ones; consider dipput_exit_all().")
+            return
+        old = (pos["limit"], pos["target"])
+        set_limits(pos)
+        if (pos["limit"], pos["target"]) != old:
+            send_limits(name, pos, "the real credit")
+
+    def finish(name, pos):
+        """The position is flat.  Realised P&L from the fills; STOP_DAY_ON_PROFIT (not on a roll); unsubscribe UNSUB_AFTER_S later; and a
+        ROLL goes straight back in around the new money."""
+        realised = sum(pos["cash"][t] / (divisor_of(t) or 1) for t in pos["cash"])
+        why = pos.get("why") or "the plugin squared off (its M2M limit or target)"
+        roll = bool(pos.get("roll"))
+        state[name]["position"] = None
+        pf_of.pop(pos["pf"], None)
+        untrack_legs(pos)
+        print(f"{name}: PF {pos['pf']} flat ({why}): realised {realised:+,.0f} rupees")
+        if STOP_DAY_ON_PROFIT and not roll and realised > 0 and pos["opened"]:
+            day_now()["won"] = True
+            print(f"{STRATEGY}: {name} closed in profit -- no more entries today (STOP_DAY_ON_PROFIT)")
+        if UNSUB_AFTER_S is not None:
+            timer = threading.Timer(UNSUB_AFTER_S, release, (pos["pf"], pos["payload"]))
+            timer.daemon = True
+            timer.start()
+        if roll and not stopping and in_window() and algo_sending(STRATEGY):
+            if enter(name):                                        # the roll: straight back in around the NEW money, no filters
+                count("rolled")
+                print(f"{name}: rolled down into a fresh spread at the new money")
+            else:
+                print(f"{name}: the roll could not be re-entered; the book is flat and waits for the filters again")
+
     def exit_all():
         for name in list(state):
             pos = state[name]["position"]
             if pos is not None:
                 pos["roll"] = False                                # a hand exit is not a roll: it does not re-open
             leave(name, "exit_all")
-
-    def on_trade(update, is_replay):
-        """orders_trade: its PF is wire-level (USER * PF_PER_USER + the book's pf), converted back before matching.
-
-        No quantity decision depends on this -- both legs are closed with `squareup`, which closes whatever the engine really holds --
-        but the TIMING does: a confirmed fill on the LONG leg is what releases leg 2 (send_short). That test is `filled >= qty`, which
-        is right whichever unit the engine reports fill_quantity in SO LONG AS QTY IS 1 LOT: with QTY above 1 and a units-reporting
-        engine (NIFTY's lot size is 75), a single lot's fill already exceeds the lot count and would release the short early, against a
-        long leg that is only partly filled. The startup check below says so if QTY is above 1."""
-        ch = update.added(["PF", "buy_sell", "fill_quantity", "fill_price"])
-        if ch is None:
-            return
-        for wire_pf, bs, qty, px in zip(ch["PF"], ch["buy_sell"], ch["fill_quantity"], ch["fill_price"]):
-            try:                                                   # NEVER let one row kill this listener: Deephaven DROPS a listener
-                pf = int(wire_pf) - USER * PF_PER_USER             # that raises, and from then on no fill is seen at all -- which
-                if pf not in pf_side:                              # would leave leg 2 unreleased and the position untracked for the
-                    continue                                       # rest of the session. (Seen on 130: one UnboundLocalError in this
-                q = int(qty)                                       # function silently stopped every later fill.)
-                filled[pf] = filled.get(pf, 0) + (q if int(bs) == pf_side[pf] else -q)
-                if int(bs) == pf_side[pf] and q > 0 and float(px) > 0:        # OPENING fills only: a squareup must not move the
-                    v = fill_val.setdefault(pf, [0.0, 0])                     # entry price the exits are measured against
-                    v[0] += float(px) * q
-                    v[1] += q
-                for nm, s2 in list(state.items()):                 # LEG 2: the long leg's fills are in, so the short may now be sold
-                    p2 = s2["position"]
-                    if (p2 is not None and not p2["short_sent"] and p2["pf_long"] == pf
-                            and lots_filled(pf, p2["long_token"]) >= p2["qty"] > 0):
-                        send_short(nm)
-                    elif p2 is not None and p2["pf_short"] == pf and lots_filled(pf, p2["short_token"]) >= p2["qty"] > 0:
-                        settle_entry(nm)                           # both legs in: the REAL credit replaces the quoted one
-            except Exception as e:
-                print(f"{STRATEGY}: a fill row could not be handled ({e!r}); the listener is kept alive so later fills still "
-                      f"arrive, but check this -- leg 2's release and the position's size both read these numbers")
-
-    def start_trade_listener(attempt=1):
-        """orders_trade is a plain console table, not a service's own, so it may not be in the session yet when this script starts."""
-        table = globals().get("orders_trade")
-        if table is None:
-            if attempt <= 60:                                      # about ten minutes of looking, then one line and no more
-                t = threading.Timer(10.0, start_trade_listener, (attempt + 1,))
-                t.daemon = True
-                t.start()
-            else:
-                print(f"{STRATEGY}: orders_trade never arrived; status() shows the ORDERED quantity, not the filled one")
-            return None
-        try:
-            from deephaven.table_listener import listen
-            trade_listener[0] = listen(table, on_trade, do_replay=False)
-            print(f"{STRATEGY}: following orders_trade -- status() shows the real filled quantity of each leg")
-        except Exception as e:
-            print(f"{STRATEGY}: could not follow orders_trade ({e}); status() shows the ORDERED quantity")
-        return trade_listener[0]
-
-    def legs_filled(pos):
-        """(short, long) really filled, or ('?', '?') while orders_trade is not being followed.  One leg short of the other is a NAKED
-        short put, which on expiry day is the one thing this structure must never be, so it is shown per leg."""
-        if trade_listener[0] is None:
-            return "?", "?"
-        return lots_filled(pos["pf_short"], pos["short_token"]), lots_filled(pos["pf_long"], pos["long_token"])
 
     def status():
         open_n = sum(1 for s in state.values() if s["position"] is not None)
@@ -966,15 +966,16 @@ def run_dipbounce_put():
         for name, s in state.items():
             pos = s["position"]
             if pos is not None:
-                short_px, long_px = last_px.get(pos["short_token"], float("nan")), last_px.get(pos["long_token"], float("nan"))
-                now_val = short_px - long_px
-                move = 100.0 * (pos["credit"] - now_val) / pos["credit"] if pos["credit"] else float("nan")
-                got_short, got_long = legs_filled(pos)
+                lp, sp = last_px.get(pos["long_token"], float("nan")), last_px.get(pos["short_token"], float("nan"))
+                move = move_of(pos, lp, sp) if pos["basis"] else float("nan")
+                lot = pos["lot"] or 1
+                m = m2m_now(pos)
                 roll_at = pos["spot"] - ROLL_DROP if ROLL_DROP is not None else float("nan")
-                print(f"   {name:12} {pos['qty']} lot(s) ordered, filled {got_short}/{got_long}  SELL {pos['short_strike']:g} PE / BUY "
-                      f"{pos['long_strike']:g} PE  credit {pos['credit']:+.2f} now {now_val:+.2f} ({move:+.2f}%)  entered at Synthetic "
-                      f"{pos['spot']:.0f}, rolls below {roll_at:.0f}, out on VT >= {VT_OUT}  PF {pos['pf_short']}/{pos['pf_long']} "
-                      f"{pos['state']}")
+                print(f"   {name:12} PF {pos['pf']} {pos['state']}  {pos['qty']} lot(s): short {-pos['net'][pos['short_token']] / lot:g} / long "
+                      f"{pos['net'][pos['long_token']] / lot:g} filled  SELL {pos['short_strike']:g} / BUY {pos['long_strike']:g} PE  credit "
+                      f"{pos['basis']:+.2f} now {sp - lp:+.2f} ({move:+.1f}%)  M2M {format(m, '+,.0f') if m is not None else '?'}  plugin "
+                      f"limit {pos['limit']:+,} target {pos['target']:,}  rolls below {roll_at:.0f}, out on VT >= {VT_OUT}"
+                      + ("  TRAILING" if pos["trailing"] else ""))
             else:
                 def _f(x):
                     return "-" if x is None else f"{x:.2f}"
@@ -999,12 +1000,37 @@ def run_dipbounce_put():
     start_trade_listener()                                         # real fill tracking for status(), retried in the background if orders_trade is late
 
     def stop():
+        """Square up every open position (the plugin closes short first), wait up to CLOSE_WAIT_S for the fills to bring them flat,
+        unsubscribe every portfolio this script holds, then stop the automation."""
+        if not stopping:
+            stopping.append(True)
+        straddle_listener.stop()
+        for name in list(state):
+            pos = state[name]["position"]
+            if pos is not None:
+                pos["roll"] = False
+                leave(name, "stop")
+        deadline = time.time() + CLOSE_WAIT_S
+        while time.time() < deadline and any(s["position"] is not None for s in state.values()):
+            time.sleep(1.0)
+        still = [n for n, s in state.items() if s["position"] is not None]
+        if still:
+            print(f"{STRATEGY}: {', '.join(still)} not seen flat after {CLOSE_WAIT_S:g}s -- CHECK THE ENGINE; unsubscribing anyway")
+        for name in still:
+            pos = state[name]["position"]
+            live.add(pos["pf"])
+            state[name]["position"] = None
+        payloads = dict(sent_payloads)
+        for pf in sorted(live):
+            if pf in payloads:
+                release(pf, payloads[pf])
+        time.sleep(2.0)
         if trade_listener[0] is not None:
             trade_listener[0].stop()
-        straddle_listener.stop()
         tick_state[1].stop()
         tick_jobs.put(None)
-        algo_stop(STRATEGY, pause=False)                           # square up + unsubscribe every portfolio, wait for it, then stop
+        algo_stop(STRATEGY, unsubscribe=False, pause=False)      # the portfolios were closed and unsubscribed above
+        print(f"{STRATEGY}: stopped")
 
     shared = globals()
     shared["dipput_status"], shared["dipput_exit_all"], shared["dipput_stop"] = status, exit_all, stop

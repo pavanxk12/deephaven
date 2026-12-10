@@ -605,7 +605,7 @@ class AbsoluteService:
 
     def __init__(self, clock: Clock, source, memory_mb: float = 200, max_age: int = 5, iv_max_age: int = 3, min_valid: "int | None" = None,
                  today_bars=None, today_iv=None, now=None, today_bars_many=None, today_iv_many=None, baskets=None, contract_of_today=None,
-                 today_v=None, today_v_many=None):
+                 today_v=None, today_v_many=None, today_expiry=None):
         self.clock, self.source = clock, source
         self.cache = Cache(int(memory_mb * 1e6))
         self.max_age, self.iv_max_age, self.min_valid = int(max_age), int(iv_max_age), min_valid
@@ -613,6 +613,7 @@ class AbsoluteService:
         self.baskets = baskets if baskets is not None else Baskets()                          # named lists of symbols for relative() (baskets.txt)
         self.today_bars_many, self.today_iv_many, self.today_v_many = today_bars_many, today_iv_many, today_v_many   # many symbols in ONE read (used by relative())
         self.contract_of_today = contract_of_today                                          # ("fut", "NIFTY") -> the contract that is the nearest today, as ("exact", name)
+        self.today_expiry = today_expiry                            # (underlying, day) -> today's nearest OPTION expiry from the live straddle series, or None
         self._now = now                                             # a function returning epoch seconds (the wall clock)
         self._days_cache: dict[str, tuple[float, list]] = {}
 
@@ -653,12 +654,12 @@ class AbsoluteService:
         return build_iv_day(np.asarray(r[0], dtype=np.int64) - self.clock.start, r[1], self.clock.slots, self.iv_max_age)
 
     # ---- which days ------------------------------------------------------------------------------------------------------------------
-    def _targets(self, level: str, n: int, today: date, days: list[str], spec=None) -> list["str | None"]:
+    def _targets(self, level: str, n: int, today: date, days: list[str], spec=None, kind: str = "pct") -> list["str | None"]:
         """The n dates to compare with, oldest first; None where that period has no such day."""
         before = [d for d in days if d < today.isoformat()]
         have = set(before)
         if level == "intradte":
-            return self._dte_targets(n, today, before, spec)
+            return self._dte_targets(n, today, before, spec, kind)
         if level == "intraday":
             out = before[-n:]
             return [None] * (n - len(out)) + out
@@ -684,20 +685,40 @@ class AbsoluteService:
             got = find(d, fut) if find is not None else None
         return future_expiry(got[1]) if got and got[0] == "exact" else None
 
-    def _dte_targets(self, n: int, today: date, before: list[str], spec) -> list["str | None"]:
+    def _option_expiry_on(self, spec, d: str, today: str) -> "date | None":
+        """For "iv" / "v": which expiry cycle day `d` belongs to is the nearest OPTION expiry of the straddle series that day (the straddle file's own Expiry
+        column) -- weekly for NIFTY, where the future is monthly. Today's comes from the live straddle series; before it has a row, the latest saved day's
+        nearest expiry stands in when it has not passed (the nearest unexpired expiry only moves forward). None when nothing says."""
+        und = underlying_of(spec)
+        if d == today:
+            got = self.today_expiry(und, d) if self.today_expiry is not None else None
+            if got is None:
+                find = getattr(self.source, "straddle_expiry", None)
+                for prev in reversed([x for x in self.days("straddle") if x < today][-1:]):
+                    e = find(prev, und) if find is not None else None
+                    if e is not None and e >= date.fromisoformat(today):
+                        got = e
+            return got
+        find = getattr(self.source, "straddle_expiry", None)
+        return find(d, und) if find is not None else None
+
+    def _dte_targets(self, n: int, today: date, before: list[str], spec, kind: str = "pct") -> list["str | None"]:
         """One day out of each of the previous n expiry cycles of this symbol: the day of that cycle whose days to expiry is NEAREST today's. Oldest first, padded with
         None when the saved files do not reach back n cycles. The days are walked newest first and the walk stops as soon as an (n+1)-th cycle appears, so a short
         look-back does not read the whole archive. Where two days of a cycle are equally far from today's DTE the later one (the smaller DTE) is kept."""
         if spec is None:
             raise ValueError("level 'intradte' needs the symbol: which expiry cycle a day belongs to is the symbol's own")
         tstr = today.isoformat()
-        now_expiry = self._expiry_on(spec, tstr, tstr)
+        expiry_on = self._expiry_on
+        if kind in ("iv", "v") and getattr(self.source, "straddle_expiry", None) is not None:
+            expiry_on = self._option_expiry_on                       # a straddle value's cycle is the option expiry it is priced off, not the future's
+        now_expiry = expiry_on(spec, tstr, tstr)
         if now_expiry is None:                                       # no contract today: there is no cycle to match the earlier days against
             return [None] * n
         want = (now_expiry - today).days                             # today's own days to expiry
         best: dict = {}                                              # expiry -> (how far that cycle's best day is from today's DTE, the day itself)
         for d in reversed(before):
-            e = self._expiry_on(spec, d, tstr)
+            e = expiry_on(spec, d, tstr)
             if e is None or e >= now_expiry:                         # no contract that day, or a day of today's OWN cycle
                 continue
             gap = abs((e - date.fromisoformat(d)).days - want)
@@ -841,7 +862,7 @@ class AbsoluteService:
         slot = min(max(raw_slot, 0), self.clock.slots - 1)           # before the open: the first slot; after the close: the last
         info = dict(series=series, level=level, symbol=symbol, minute=slot, n=n, ref=ref_label(rf, self.clock))
         days = self.days("straddle" if kind in ("iv", "v") else "candles")
-        targets = self._targets(level, n, date.fromisoformat(today), days, spec)
+        targets = self._targets(level, n, date.fromisoformat(today), days, spec, kind)
         blevel = base_level(level)                                   # which days to compare is settled above; each of them is then read as a plain day
         hist = np.array([NAN if d is None else self._value_at(kind, rf, blevel, spec, d, slot, days, today) for d in targets], dtype=np.float64)
         cur = float(now) if now is not None else self._value_at(kind, rf, blevel, spec, today, slot, days, today)
@@ -858,7 +879,7 @@ class AbsoluteService:
         """Every saved date whose data one absolute() call needs: the n targets and what each reference needs besides (the earlier days of a week / month, the previous day)."""
         need: set = set()
         blevel = base_level(level)
-        for d in self._targets(level, n, today, days, spec):
+        for d in self._targets(level, n, today, days, spec, kind):
             if d is not None:
                 need.add(d)
                 need.update(self._ref_days(ref, blevel, d, days))
@@ -1152,6 +1173,27 @@ class ParquetSource:
         minute = np.array([int(s[0:2]) * 60 + int(s[3:5]) for s in times], dtype=np.int64)
         return minute, t[col].to_numpy().astype(np.float64)[keep]
 
+    def straddle_expiry(self, day: str, underlying: str) -> "date | None":
+        """The nearest option expiry of `underlying` in that day's straddle file (its Expiry column), cached per file; None when the file or the symbol is missing."""
+        path = self._path("straddle", day)
+        if path is None:
+            return None
+        cache = self.__dict__.setdefault("_expiry_cache", {})
+        key = (path, underlying)
+        if key not in cache:
+            _, pq = self._pq()
+            got = None
+            try:
+                t = pq.read_table(path, columns=["Expiry"], filters=[("Symbol", "=", underlying)])
+                vals = [str(x)[:10] for x in t["Expiry"].to_pylist() if x is not None]
+                got = date.fromisoformat(min(vals)) if vals else None
+            except Exception:
+                got = None
+            cache[key] = got
+            if len(cache) > 20_000:
+                cache.pop(next(iter(cache)))
+        return cache[key]
+
     def iv_many(self, day: str, underlyings):
         return self._straddle_many(day, underlyings, "IV")
 
@@ -1335,4 +1377,17 @@ def deephaven_readers(app):
     def today_v_many(unders, day):
         return today_straddle_many("V", "vmany", unders, day)
 
-    return today_bars, today_iv, today_bars_many, today_iv_many, contract_of, today_v, today_v_many
+    def today_expiry(und, day):
+        """Today's nearest option expiry of `und` from the live straddle series (None before it has a row of that underlying)."""
+        table = app.tables.get("straddle_series")
+        if table is None or not _NAME.match(und):
+            return None
+        try:
+            from deephaven.pandas import to_pandas
+            df = to_pandas(table.where(f"Symbol == `{und}`").view(["Expiry"]).select_distinct(["Expiry"]))
+            vals = [str(x)[:10] for x in df["Expiry"].tolist() if x is not None and str(x) not in ("", "None", "NaT")]
+            return date.fromisoformat(min(vals)) if vals else None
+        except Exception:
+            return None
+
+    return today_bars, today_iv, today_bars_many, today_iv_many, contract_of, today_v, today_v_many, today_expiry
