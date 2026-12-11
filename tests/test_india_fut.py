@@ -20,8 +20,8 @@ import pyarrow.parquet as pq  # noqa: E402
 
 RSI = inline_params(EXAMPLES / "11_india_fut_rsi_crossorder.py")
 Z = inline_params(EXAMPLES / "12_india_fut_zscore_crossorder.py")
-ENGINE_NAME = re.search(r'^    ENGINE = [{]"strategyname": "([^"]+)"', RSI, re.M).group(1)                                       # whatever plugin name the owner has typed (CrossOrder or single)
-USER_ID = int(re.search(r"^    USER = (\d+)", RSI, re.M).group(1))
+ENGINE_NAME = re.search(r'^[ \t]+ENGINE = [{]"strategyname": "([^"]+)"', RSI, re.M).group(1)                                       # whatever plugin name the owner has typed (CrossOrder or single)
+USER_ID = int(re.search(r"^[ \t]+USER = (\d+)", RSI, re.M).group(1))
 ALWAYS_OPEN = "WINDOW = (dtime(0, 0), dtime(23, 59, 59))"
 DAY0 = np.datetime64("2026-10-19T14:00")
 STOCKS = [f"S{i:02d}" for i in range(20)]
@@ -76,11 +76,11 @@ def start(src_text, name, tmp_path, monkeypatch, unders=STOCKS, rel=None, extra_
     ns["straddle_start"] = lambda n=0, **k: straddle_calls.append(n)                                  # the script may start the straddle itself
     ns["relative"], ns["absolute"] = relative, absolute
     ns["basket"] = lambda n, members, **k: saved.append((n, list(members)))
-    src_text = re.sub(r"^    ONLY = \[.*?\]", "    ONLY = []", src_text, count=1, flags=re.M | re.S)                    # the owner's own list of stocks: the tests use the fake futures
+    src_text = re.sub(r"^([ \t]+)ONLY = \[.*?\]", r"\1ONLY = []", src_text, count=1, flags=re.M | re.S)                    # the owner's own list of stocks: the tests use the fake futures
     # one basket of the fake futures. The closing brace may be on its own line (a script that still holds its
     # own literals) or at the end of the line (one whose values come back from params.ini on a single line).
-    src_text = re.sub(r"^    SECTOR_BASKETS = \{.*?\}[ \t]*$", f"    SECTOR_BASKETS = {{\"all\": {list(unders)!r}}}", src_text, count=1, flags=re.M | re.S)
-    src = re.sub(r"^    WINDOW = \(dtime\([^)]*\), dtime\([^)]*\)\)", f"    {ALWAYS_OPEN}", src_text, count=1, flags=re.M)        # whatever hours the script owns, tests run all day
+    src_text = re.sub(r"^([ \t]+)SECTOR_BASKETS = \{.*?\}[ \t]*$", lambda m: f"{m.group(1)}SECTOR_BASKETS = {{\"all\": {list(unders)!r}}}", src_text, count=1, flags=re.M | re.S)
+    src = re.sub(r"^([ \t]+)WINDOW = \(dtime\([^)]*\), dtime\([^)]*\)\)", lambda m: f"{m.group(1)}{ALWAYS_OPEN}", src_text, count=1, flags=re.M)        # whatever hours the script owns, tests run all day
     src = re.sub(r"EXIT_AT = dtime\([^)]*\)", "EXIT_AT = dtime(23, 59, 59)", src)      # whatever the owner typed -> late, so the real clock never matters
     if "ACT_ON_BAR_END = True" not in replace:                                                      # the older tests feed any number of candles: they look at every minute
         src = src.replace("ACT_ON_BAR_END = True", "ACT_ON_BAR_END = False")
@@ -131,12 +131,14 @@ def test_11_builds_named_sector_baskets_from_sector_baskets_and_excludes(tmp_pat
 @pytest.mark.parametrize("text,name,tag", [(RSI, "11_india_fut_rsi_crossorder.py", "meanrevert"), (Z, "12_india_fut_zscore_crossorder.py", "india_fut_zscore")], ids=["11", "12"])
 def test_it_trades_the_nearest_future_with_the_india_plugin_fields_and_leaks_no_names(text, name, tag, tmp_path, fake_dh, monkeypatch):
     ns, app, svc, wire, saved, rel, before = start(text, name, tmp_path, monkeypatch)
-    leaked = sorted(n for n in set(ns) - before if not n.startswith(tag) and n != f"run_{tag}" and not n.startswith("__"))
+    from algo.strategies import Strategy
+    leaked = sorted(n for n in set(ns) - before if not n.startswith(tag) and n != f"run_{tag}" and not n.startswith("__")
+                    and n != "strategy" and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
     assert leaked == []
     assert "Asia/Kolkata" in text and "America/New_York" not in text and "TRADE_AS" not in text
     # the same engine plugin, and each script's own user (11 and 12 no longer share one: 4 and 3)
     assert f'"strategyname": "{ENGINE_NAME}"' in text
-    own_user = int(re.search(r"^    USER = (\d+)", text, re.M).group(1))
+    own_user = int(re.search(r"^[ \t]+USER = (\d+)", text, re.M).group(1))
     assert own_user in (3, 4)                                                                       # the test NATS service allows users 3 and 4
     svc.on_stop()
 
@@ -216,12 +218,12 @@ def test_at_the_time_exit_script_11_stops_like_algo_stop_and_the_others_use_the_
         time.sleep(0.1)
     time.sleep(0.2)
     feeder(Update(added={"token": [100], "Close": [last - 0.26], "Minute": [DAY0 + np.timedelta64(1, "m")]}), False)       # the next candle after the exit time
-    assert wait_for(lambda: len(wire.sent) == 4)
-    assert [lab for _, lab, _ in wire.sent[1:]] == ["pause_unpause:Pause", "squareup", "unsubscribe"]
-    assert wait_for(lambda: "india_fut_rsi" not in app.plugins)
+    assert wait_for(lambda: len(wire.sent) == 3)
+    assert [lab for _, lab, _ in wire.sent[1:]] == ["squareup", "unsubscribe"]                       # algo_stop(pause=False): no pause step
+    assert wait_for(lambda: "meanrevert" not in app.plugins)
     svc.on_stop()
-    for text in (RSI, Z):                                                                              # 12 has the same code as 11
-        assert "threading.Thread(target=time_stop" in text and 'leave(token, f"time exit' not in text
+    assert "self.time_exit()" in RSI and 'leave(token, f"time exit' not in RSI                         # 11 uses the base class's time exit
+    assert "threading.Thread(target=time_stop" in Z and 'leave(token, f"time exit' not in Z
 
 
 @pytest.mark.parametrize("text,name", [(RSI, "11_india_fut_rsi_crossorder.py"), (Z, "12_india_fut_zscore_crossorder.py")], ids=["11", "12"])
@@ -271,7 +273,7 @@ def test_no_entry_while_the_script_holds_as_many_portfolios_as_allowed(tmp_path,
 @pytest.mark.parametrize("text", [RSI, Z, inline_params(EXAMPLES / "08_us_basket_rsi_crossorder.py"), inline_params(EXAMPLES / "10_us_zscore_crossorder.py")], ids=["11", "12", "08", "10"])
 def test_all_four_scripts_release_a_closed_portfolio_and_have_the_limit(text):
     import re as _re
-    assert _re.search(r"^    MAX_PORTFOLIOS = \d+", text, _re.M) and _re.search(r"^    UNSUB_AFTER_S = \d+", text, _re.M)             # whatever numbers the owner has typed
+    assert _re.search(r"^[ \t]+MAX_PORTFOLIOS = \d+", text, _re.M) and _re.search(r"^[ \t]+UNSUB_AFTER_S = \d+", text, _re.M)             # whatever numbers the owner has typed
     # 08 and 14 schedule release_exit() instead, which checks the fills before it lets the portfolio go, so the
     # timer's first argument is written differently there; and they now arm it through their own later(), which
     # cancels on stop and refuses to act once the paste is no longer the live one. All three forms wait UNSUB_AFTER_S.
@@ -332,11 +334,12 @@ def test_the_tick_exit_edits_the_token_table_from_a_worker_thread_and_a_tick_clo
     ns, app, svc, wire, saved, rel, before = start(
         RSI, "11_india_fut_rsi_crossorder.py", tmp_path, monkeypatch, unders=["S00", "S01", "S02"], extra_ns={"fo_market_data": Feed()},
         **{"N_BASKETS = 4": "N_BASKETS = 1", "RSI_LIVE = False": "RSI_LIVE = True", "UNSUB_AFTER_S = 60": "UNSUB_AFTER_S = 30"})
-    on_tick, on_candle = candle_feed(fake_dh).fn, candle_feed(fake_dh).fn                                                 # the tick listener is made first, then the candle one
+    on_tick = next(h.fn for h in reversed(fake_dh) if getattr(h.fn, "__name__", "") == "on_tick" and not h.stopped)
+    on_candle = candle_feed(fake_dh).fn
     entry = last - 0.25
     on_candle(Update(added={"token": [100], "Close": [entry], "Minute": [DAY0]}), False)              # the entry, made inside the candle listener
     assert wait_for(lambda: len(wire.sent) == 1) and wire.sent[0][1] == "subscribe"
-    assert wait_for(lambda: edits == [("add", "india_fut_rsi-tick-keys")])                            # the token was added by the worker thread, not by the listener
+    assert wait_for(lambda: edits == [("add", "meanrevert-tick-keys")])                            # the token was added by the worker thread, not by the listener
     div = app.master.divisor_of.get(100) or app.market.price_div
     for _ in range(60):                                                                              # +3% on the tick feed: the target (1.5%). Ticks before the reply opens the position are ignored.
         on_tick(Update(added={"token": [100], "ltp": [int(entry * div * 1.03)]}), False)
@@ -344,7 +347,7 @@ def test_the_tick_exit_edits_the_token_table_from_a_worker_thread_and_a_tick_clo
             break
         time.sleep(0.1)
     assert wait_for(lambda: [lab for _, lab, _ in wire.sent] == ["subscribe", "squareup"])
-    assert wait_for(lambda: ("delete", "india_fut_rsi-tick-keys") in edits)                           # and the token left the table once the exit was confirmed
+    assert wait_for(lambda: ("delete", "meanrevert-tick-keys") in edits)                           # and the token left the table once the exit was confirmed
     svc.on_stop()
 
 
@@ -397,8 +400,9 @@ ALL_SIX = ["08_us_basket_rsi_crossorder.py", "10_us_zscore_crossorder.py", "11_i
 def test_every_ranking_script_retries_a_failed_ranking_and_counts_where_signals_go(name):
     text = inline_params(EXAMPLES / name)
     for needle in ("RETRY_RANKING_S = 20", "def ranking_failed(token, first, e):", "retry[token] = first", "due = list(retry.items())", 'count("signals")' if name[:2] in ("08", "10", "11", "12") else 'count("looked at")',
-                   'count("ranking errors")', '"   signals: "'):
+                   'count("ranking errors")'):
         assert needle in text, (name, needle)
+    assert '"   signals: "' in text or "self.counts = counts" in text, (name, "the signal counts reach status()")
     # the spread-gated scripts (08, 14) ARM an entry and send it when the spread tightens; the others enter straight away
     assert 'count("entered")' in text or 'count("armed")' in text, (name, "entered/armed")
     assert "the ranking is not available ({e}); no trade" not in text                                    # the old one-shot message (with the whole stack trace) is gone

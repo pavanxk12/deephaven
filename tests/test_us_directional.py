@@ -23,13 +23,13 @@ OPEN_WINDOW = re.search(r"WINDOW = [(]dtime[(]\d+, \d+[)], dtime[(]\d+, \d+[)][)
 # these tests into no-ops. A BUY needs every reference AT OR ABOVE its REL_BUY threshold; a SELL needs every
 # one STRICTLY BELOW its REL_SELL threshold -- which is what these tests missed: REL_SELL["pct_open"] is
 # 10.0 now (it was 20.0 when they were written), and a flat pct=SELL_PCT is not below 10.0.
-REL_BUY_T = ast.literal_eval(re.search(r"^    REL_BUY = (\{.*?\})", SCRIPT, re.M).group(1))
-REL_SELL_T = ast.literal_eval(re.search(r"^    REL_SELL = (\{.*?\})", SCRIPT, re.M).group(1))
+REL_BUY_T = ast.literal_eval(re.search(r"^[ \t]+REL_BUY = (\{.*?\})", SCRIPT, re.M).group(1))
+REL_SELL_T = ast.literal_eval(re.search(r"^[ \t]+REL_SELL = (\{.*?\})", SCRIPT, re.M).group(1))
 BUY_PCT = max(REL_BUY_T.values())                            # at or above every BUY threshold
 SELL_PCT = max(0.0, min(REL_SELL_T.values()) - 1.0)          # strictly below every SELL threshold
-RVOL_MIN = float(re.search(r"^    RVOL_MIN_MULT = ([0-9.]+)", SCRIPT, re.M).group(1))
+RVOL_MIN = float(re.search(r"^[ \t]+RVOL_MIN_MULT = ([0-9.]+)", SCRIPT, re.M).group(1))
 RVOL_LOW = RVOL_MIN * 0.5                                    # the fake history averages 1.0, so this is under the gate
-USER_ID = int(re.search(r"^    USER = (\d+)", SCRIPT, re.M).group(1))        # the user this script sends as
+USER_ID = int(re.search(r"^[ \t]+USER = (\d+)", SCRIPT, re.M).group(1))        # the user this script sends as
 
 
 def start(tmp_path, monkeypatch, pct=50.0, iv_cannot=False, rvol_now=10.0, turnover_now=1e12, **replace):
@@ -110,7 +110,7 @@ def test_the_weak_side_on_both_refs_sells(tmp_path, fake_dh, monkeypatch):
 
 
 def test_rvol_below_the_minimum_multiple_of_the_average_refuses_the_entry(tmp_path, fake_dh, monkeypatch):
-    assert re.search(r"^    RVOL_MIN_MULT = [0-9.]+", SCRIPT, re.M)      # whatever the owner has typed; the cases below set their own
+    assert re.search(r"^[ \t]+RVOL_MIN_MULT = [0-9.]+", SCRIPT, re.M)      # whatever the owner has typed; the cases below set their own
     svc, wire, entries, calls = run(tmp_path, fake_dh, monkeypatch, up=True, pct=BUY_PCT, rvol_now=RVOL_LOW)     # would otherwise be the clean BUY of the first test
     assert wire.sent == []
     assert ("absolute", "volume", "NIFTY") in calls
@@ -177,7 +177,7 @@ def test_with_one_entry_per_stock_a_stock_is_not_entered_again_after_its_exit(tm
 
 
 def test_entry_value_makes_the_quantity_int_value_over_the_close(tmp_path, fake_dh, monkeypatch, capsys):
-    assert re.search(r"^    ENTRY_VALUE = ", SCRIPT, re.M)      # whatever the owner has typed; the case below sets its own
+    assert re.search(r"^[ \t]+ENTRY_VALUE = ", SCRIPT, re.M)      # whatever the owner has typed; the case below sets its own
     svc, wire, entries, calls = run(tmp_path, fake_dh, monkeypatch, up=True, pct=BUY_PCT, **{"ENTRY_VALUE = None": "ENTRY_VALUE = 100000.0"})
     px = float(re.search(r"BUY (\d+) lot\(s\) at ([0-9.]+)(?: \(LimitOrder\))? on PF", capsys.readouterr().out).group(2))
     subs = [p for _, lab, p in wire.sent if lab == "subscribe"]

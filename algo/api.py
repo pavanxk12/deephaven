@@ -25,8 +25,10 @@ from algo.lookup import (contract, contracts, expiries, last_candles, last_price
                          strikes)
 from algo.data.master import Master
 from algo.data.store import DEFAULT_TABLES, PREFIX, Eod, make_store, normalise_day, save_tables
-from algo.automation import (algo_closes_itself, algo_exit, algo_on_close, algo_pause, algo_portfolios, algo_sending, algo_start, algo_stop, algo_unpause,
+from algo.automation import (algo_closes_itself, algo_on_close, algo_portfolios, algo_sending,
                              algo_unsubscribe, pf_activate, pf_assign, pf_allowed, pf_cooling, pf_leg, pf_mark, pf_track, watch)
+from algo.strategies import (algo_counts, algo_exit, algo_get, algo_list, algo_orders, algo_params, algo_pause, algo_pfs, algo_reload,
+                             algo_resume, algo_start, algo_status, algo_stop, algo_unpause)
 from algo.series.straddle import Straddle, StraddleConfig
 from algo.strategy.registry import PortfolioRegistry
 
@@ -788,11 +790,6 @@ def console_open(strategy: str) -> bool:
     return done
 
 
-def algo_status() -> None:
-    """What is running."""
-    _app().status()
-
-
 # The functions by service, for algo_help(). Every function in FUNCTIONS must be in exactly one group (a test checks it).
 GROUPS = {
     "MASTER (contracts)": ("master_build", "contract", "contracts", "expiries", "strikes", "nearest_strikes"),
@@ -806,6 +803,7 @@ GROUPS = {
     "ABSOLUTE / RELATIVE (now vs before, now vs a basket)": ("absolute", "relative", "basket", "absolute_warm", "absolute_settings"),
     "CONSOLE (one window per strategy)": ("console_open",),
     "START THE DAY BY ITSELF": ("day_auto",),
+    "STRATEGIES (one class per strategy)": ("algo_reload", "algo_resume", "algo_list", "algo_pfs", "algo_orders", "algo_counts", "algo_params", "algo_get"),
     "WHAT IS RUNNING": ("algo_status", "algo_help"),
 }
 
@@ -831,7 +829,8 @@ FUNCTIONS = (master_build, contract, contracts, expiries, strikes, nearest_strik
              pf_subscribe, pf_pause, pf_unpause, pf_squareup, pf_unsubscribe, pf_apply, nats_block, nats_unblock,
              registry_start, registry_connect, registry_stop, pf_create, pf_register, pf_list, algo_start, algo_stop, pf_track,
              pf_assign, pf_activate, pf_leg, pf_mark, pf_cooling, pf_allowed, algo_sending, watch, algo_portfolios, algo_pause, algo_unpause, algo_exit,
-             algo_unsubscribe, algo_on_close, algo_closes_itself, console_open, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
+             algo_unsubscribe, algo_on_close, algo_closes_itself, algo_reload, algo_resume, algo_list, algo_pfs, algo_orders, algo_counts,
+             algo_params, algo_get, console_open, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
 
 
 def install(ns: dict, market: "str | None" = None, paths: Paths | None = None, level: int = logging.INFO) -> App:

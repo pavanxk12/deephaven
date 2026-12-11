@@ -723,6 +723,10 @@ def inline_params(path):
                 or body.startswith("P = _params"):
             continue
         m = _re.match(r'^([A-Z][A-Z0-9_]*) = P\["([A-Z0-9_]+)"\]$', body)
+        if m and m.group(2) == "ENGINE" and cfg.has_section("engine"):          # the shared [engine] under the strategy's own keys
+            from algo.strategies import load_params
+            out.append(f"{ind}{m.group(1)} = {_py(load_params(section, path.parent.name, str(path.parent))['ENGINE'])}\n")
+            continue
         if m:
             out.append(f"{ind}{m.group(1)} = {value(m.group(2))}\n")
             continue

@@ -20,7 +20,7 @@ import pyarrow.parquet as pq  # noqa: E402
 SCRIPT = inline_params(EXAMPLES / "08_us_basket_rsi_crossorder.py")
 def basket_block(src):
     """The text of the `    BASKETS = {...}` statement (one line or many) and its start and end in `src`."""
-    start = src.index("\n    BASKETS = {") + 1
+    start = re.search(r"\n[ \t]*    BASKETS = \{", src).end() - len("    BASKETS = {")      # keeps any deeper indent (a class script's build())
     i = src.index("{", start)
     depth = 0
     for j in range(i, len(src)):
@@ -32,7 +32,7 @@ def basket_block(src):
 ALWAYS_OPEN = "WINDOW = (dtime(0, 0), dtime(23, 59, 59))"
 OPEN_WINDOW = re.search(r"WINDOW = [(]dtime[(]\d+, \d+[)], dtime[(]\d+, \d+[)][)]", SCRIPT).group(0)             # whatever times the owner has typed
 ENGINE_NAME = re.search(r'"strategyname": "([^"]+)"', SCRIPT).group(1)                                              # the strategy name the owner has typed (CrossOrder or single)
-USER_ID = int(re.search(r"^    USER = (\d+)", SCRIPT, re.M).group(1))                                                 # the user the script sends as
+USER_ID = int(re.search(r"^[ \t]+USER = (\d+)", SCRIPT, re.M).group(1))                                                 # the user the script sends as
 MY_BASKET = '    BASKETS = {"us_stocks": ["NIFTY", "A1", "A2"]}\n'                         # NIFTY is the one contract the test master has (token 1)
 DAY0 = np.datetime64("2026-10-19T14:00")                                                # the first live minute (UTC), after the history days
 
@@ -88,8 +88,9 @@ def feed(fake_dh, closes, first=0, tick=True):
     anything straight from a candle: a signal only ARMS the entry, and the order goes out on the first tick
     whose spread is inside SPREAD_MAX. bid = ask = ltp here, a zero spread, so the gate always opens.
     Pass tick=False to feed candles alone and watch an entry sit armed."""
+    on_candle = candle_feed(fake_dh).fn                                                            # taken once: a time exit may stop it mid-way
     for i, c in enumerate(closes):
-        candle_feed(fake_dh).fn(Update(added={"token": [FUT], "Close": [float(c)], "Minute": [DAY0 + np.timedelta64(first + i, "m")]}), False)
+        on_candle(Update(added={"token": [FUT], "Close": [float(c)], "Minute": [DAY0 + np.timedelta64(first + i, "m")]}), False)
         if tick and listener_on(fake_dh, "fo_market_data") is not None:
             quote(fake_dh, FUT, float(c))
 
@@ -125,7 +126,9 @@ def test_without_history_the_rsi_needs_ten_five_minute_bars_and_then_a_fall_send
     out = capsys.readouterr().out
     assert "history: no candles_<day>.parquet" in out
     # 08's STRATEGY is "meanrevert" now, so that is the prefix it leaves in the terminal
-    leaked = sorted(n for n in set(ns) - before if not n.startswith("meanrevert") and n != "run_meanrevert" and not n.startswith("__"))
+    from algo.strategies import Strategy
+    leaked = sorted(n for n in set(ns) - before if not n.startswith("meanrevert") and n != "run_meanrevert" and not n.startswith("__")
+                    and n != "strategy" and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
     assert leaked == []                                                                           # nothing that could overwrite another script's names
     feed(fake_dh, [100.0 - 0.25 * i for i in range(45)])                                          # 45 minutes = 9 five-minute bars: one short
     time.sleep(0.2)
@@ -297,7 +300,8 @@ def test_at_the_time_exit_nothing_is_squared_up_and_the_portfolio_goes_on_its_ow
     while datetime.now(ZoneInfo("America/New_York")).time() < when and time.time() < end:
         time.sleep(0.1)
     time.sleep(0.2)
-    feed(fake_dh, [entry * 1.001], first=2)                                                        # the next candle after the exit time
+    if any(not h.stopped and getattr(getattr(h, "table", None), "name", None) not in ("orders_trade", "fo_market_data") for h in fake_dh):
+        feed(fake_dh, [entry * 1.001], first=2)                                                    # the next candle after the exit time (unless the clock stopped it first)
     assert wait_for(lambda: any(lab == "unsubscribe" for _, lab, _ in wire.sent))                  # the ENTRY's own release timer lets its portfolio go
     assert not any(lab == "squareup" for _, lab, _ in wire.sent), [lab for _, lab, _ in wire.sent]  # ... and nothing was ever squared up
     assert {subj for subj, lab, _ in wire.sent if lab != "subscribe"} == {"cmd.hft.1001"}           # all of it on the entry's portfolio
@@ -361,7 +365,7 @@ def test_with_one_entry_per_stock_a_stock_is_not_entered_again_after_its_exit(tm
 
 
 def test_entry_value_makes_the_quantity_int_value_over_the_close_and_skips_an_entry_it_cannot_afford(tmp_path, fake_dh, monkeypatch, capsys):
-    assert re.search(r"^    ENTRY_VALUE = ", SCRIPT, re.M)      # whatever the owner has typed; each case below sets its own
+    assert re.search(r"^[ \t]+ENTRY_VALUE = ", SCRIPT, re.M)      # whatever the owner has typed; each case below sets its own
     ns, app, svc, wire, calls, before = start(tmp_path, monkeypatch, **{"ENTRY_VALUE = None": "ENTRY_VALUE = 1000.0"})
     feed(fake_dh, [100.0 - 0.25 * i for i in range(60)])
     assert wait_for(lambda: len(wire.sent) == 1)

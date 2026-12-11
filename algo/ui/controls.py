@@ -112,3 +112,62 @@ def set_sending(app, svc, strategy: "str | None", on: bool) -> str:
     else:
         run.send_off()
     return ""
+
+
+# ---- a strategy class's own buttons (Status / Start / Stop / Exit / Pause / Resume) --------------------------------------------------
+# The running strategy objects and the algo_* functions are found in app.shared, so the console never imports algo.strategies.
+STRATEGY_ACTIONS = ("start", "stop", "exit", "pause", "resume")
+
+
+def strategy_line(app, strategy: "str | None") -> "str | None":
+    """The one-line summary of a strategy class for its window; "<name>: stopped" once stopped; None when it is not a strategy class
+    (a plain script's window shows no strategy row)."""
+    if not strategy:
+        return None
+    s = app.shared.get("strategies", {}).get(strategy)
+    if s is not None:
+        try:
+            return s.summary()
+        except Exception as e:
+            return f"{strategy}: status not available ({e!r})"
+    return f"{strategy}: stopped" if strategy in app.shared.get("strategy_known", {}) else None
+
+
+def strategy_paused(app, strategy: "str | None") -> bool:
+    s = app.shared.get("strategies", {}).get(strategy) if strategy else None
+    return bool(getattr(s, "entries_paused", False))
+
+
+def strategy_status(app, strategy: str) -> str:
+    """What algo_status(name) prints, as text for the window."""
+    import contextlib
+    import io
+    api = app.shared.get("strategy_api")
+    if api is None:
+        return "no strategy class is loaded"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        api.algo_status(strategy)
+    return buf.getvalue().rstrip()
+
+
+def strategy_action(app, strategy: "str | None", action: str, spawn) -> str:
+    """Run algo_start / algo_stop / algo_exit / algo_pause / algo_resume for this window's strategy. `spawn(fn)` runs it OFF the UI
+    thread: a stop and an exit wait for the fills. Returns "" when handed over, else why not."""
+    if action not in STRATEGY_ACTIONS:
+        return f"unknown action {action!r}"
+    api = app.shared.get("strategy_api")
+    known = app.shared.get("strategy_known", {})
+    if api is None or not strategy or strategy not in known:
+        return f"{strategy!r} is not a strategy class started in this session"
+    running = strategy in app.shared.get("strategies", {})
+    if action == "start":
+        if running:
+            return f"{strategy} is already running"
+        spawn(lambda: api.algo_start(known[strategy]))
+        return ""
+    if not running:
+        return f"{strategy} is not running (Start it)"
+    fn = {"stop": api.algo_stop, "exit": api.algo_exit, "pause": api.algo_pause, "resume": api.algo_resume}[action]
+    spawn(lambda: fn(strategy))
+    return ""

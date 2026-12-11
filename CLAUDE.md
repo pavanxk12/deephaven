@@ -69,6 +69,26 @@ a pre-trade `feed_price()` snapshot is only a guess and must not be used as the 
 
 ---
 
+## Strategies are classes
+
+Every live strategy is a class on one of the bases in `algo/strategies.py` and is started with `algo_start("<params section>")`:
+
+| base | closes by | scripts |
+|---|---|---|
+| `IndiaStrategy` | `algo_stop` squares up + unsubscribes the book | 11, 13, 21, 22 |
+| `IndiaSelfClosing` | its own `leave()`, wait flat, unsubscribe with its payloads | 19, 23, 28 |
+| `UsStrategy` | its own limit orders (`close_out`), never a squareup | 08, 14, 20, 24, 27 |
+
+The base owns start, stop, the EXIT_AT time exit, exit-all, pause/resume, the status header and the console's strategy row; a
+script's `build()` holds only its own logic and hands the base its hooks with `self.bind(...)`. **Write a new strategy the same
+way — never its own stop/status/exit wiring.** Every entry must check `self.may_enter()` (that is what `algo_pause` switches).
+`06`, `17` (plain scripts by design) and `25`, `26` (order-test tools) are not classes.
+
+The engine's shared fields (server, account, algo id; on US also the plugin and MAX_TRIES) live once in the `[engine]` section
+of each `params.ini`; a strategy's own `ENGINE` line adds only what is its own and wins on any key it repeats.
+
+---
+
 ## Deploying a wheel
 
 Full procedure in **[DEPLOY.md](DEPLOY.md)**. The short form:
@@ -165,14 +185,13 @@ That was a check of the package **source**, not an execution test — this PC ha
 python -m pytest -q
 ```
 
-**913 pass; 6 fail, and those 6 are pre-existing** — four `06_nifty_rsi_churning` command-count
-tests in `test_examples.py` and two wall-clock tests in `test_india_fut.py`. Treat any *other*
-failure as yours.
+**921 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
+tick-exit test in `test_india_fut.py`, and one Postgres backup test. Treat any *other* failure as yours.
 
 `tests/conftest.py` **fakes Deephaven**, so a green suite says nothing about compatibility with a
 real Deephaven version. `tests/test_independence.py` enforces the layering: `series` may import
 `core` and `data` only.
 
 The live scripts in `examples/live/` are **pasted into a terminal**, not packaged — they are not in
-the wheel. `19`, `23`, `24`, `25` and `26` have **no tests of their own**; the credit/debit P&L sign
+the wheel. `19`, `23`, `24`, `25`, `26`, `27` and `28` have **no tests of their own**; the credit/debit P&L sign
 and the roll accounting are the two places a mistake would be silent and expensive.

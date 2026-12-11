@@ -37,7 +37,8 @@ from algo.core.plugin import Plugin
 from algo.strategy.guard import guard_of
 from algo.ui import tables as q
 from algo.ui.redraw import Redraw
-from algo.ui.controls import exit_all, is_sending, master_is_off, nats_status, set_sending, square_up_mode
+from algo.ui.controls import (exit_all, is_sending, master_is_off, nats_status, set_sending, square_up_mode, strategy_action,
+                              strategy_line, strategy_paused, strategy_status)
 from algo.ui.filters import LAKH, PF_PER_USER, Filters, in_lakh, limit_text, limit_value, Strategies, as_int, number_of, plain, row_value, safe_strategy, strategy_cond, time_conds
 
 GREEN, RED, BLUE, ORANGE, AMBER, PURPLE, GREY, INK = (
@@ -547,6 +548,8 @@ def fast_positions(net_tbl, ctx: Ctx):
 def control_panel(ctx: Ctx):
     confirm, set_confirm = ui.use_state(False)          # square up all needs a second click
     warn, set_warn = ui.use_state("")
+    strat_confirm, set_strat_confirm = ui.use_state("")  # "stop" / "exit" waiting for its second click
+    strat_text, set_strat_text = ui.use_state("")        # the last Status, shown under the strategy buttons
     redraw = use_redraw(ctx)
     if ctx.limits is not None:                           # a limit breach switches the strategy off: redraw so the button follows
         ui.use_effect(lambda: ctx.limits.on_change(lambda s: s == ctx.strategy and redraw.soon()), [])
@@ -598,6 +601,28 @@ def control_panel(ctx: Ctx):
         set_warn(exit_all(ctx.app, ctx.strategies.names(), ctx.strategy, spawn))
         redraw()
 
+    def handle_strategy(action):
+        """The strategy class's own buttons: the same algo_* functions as the terminal. Stop and Exit need a second click."""
+        if action == "status":
+            set_strat_text(strategy_status(ctx.app, ctx.strategy))
+            return
+        if action in ("stop", "exit") and strat_confirm != action:
+            set_strat_confirm(action)
+            return
+        set_strat_confirm("")
+
+        def spawn(fn):
+            def work():
+                try:
+                    fn()
+                except Exception as e:
+                    print(f"console: {ctx.strategy} {action}: {e!r}")
+                redraw.soon()
+            threading.Thread(target=work, name=f"console_{action}", daemon=True).start()
+
+        set_warn(strategy_action(ctx.app, ctx.strategy, action, spawn))
+        redraw()
+
     def pbtn(label, color, on_press, outline=False, disabled=False):
         return ui.button(label, on_press=on_press, is_disabled=disabled,
                          UNSAFE_style={"background": "#ffffff" if outline else color,
@@ -617,6 +642,30 @@ def control_panel(ctx: Ctx):
                  pbtn("Cancel", GREY, lambda: set_confirm(False), outline=True), gap="size-100", wrap=True)
          if confirm and all_paused else pbtn("Square off all", RED, lambda: set_confirm(True), disabled=not all_paused))
     )
+    line = strategy_line(ctx.app, ctx.strategy)
+    strategy_row = []
+    if line is not None:
+        up = not line.endswith(": stopped")
+        paused = strategy_paused(ctx.app, ctx.strategy)
+
+        def confirm_or(action, label, color):
+            if strat_confirm == action:
+                return ui.flex(pbtn(f"Confirm {label.lower()}", color, lambda: handle_strategy(action)),
+                               pbtn("Cancel", GREY, lambda: set_strat_confirm(""), outline=True), gap="size-100")
+            return pbtn(label, color, lambda: handle_strategy(action), disabled=not up)
+
+        strategy_row = [
+            ui.html.div("STRATEGY", style={"color": GREY, "fontSize": "11px", "fontWeight": "bold"}),
+            ui.html.div(line, style={"fontSize": "12px", "fontWeight": "600"}),
+            ui.flex(pbtn("Status", BLUE, lambda: handle_strategy("status"), outline=True, disabled=not up),
+                    pbtn("Start", GREEN, lambda: handle_strategy("start"), disabled=up),
+                    confirm_or("stop", "Stop", RED),
+                    confirm_or("exit", "Exit", ORANGE),
+                    pbtn("Resume" if paused else "Pause entries", GREEN if paused else AMBER,
+                         lambda: handle_strategy("resume" if paused else "pause"), disabled=not up),
+                    gap="size-100", wrap=True),
+            *([ui.html.div(strat_text, style={"fontSize": "11px", "whiteSpace": "pre-wrap", "fontFamily": "monospace"})] if strat_text and up else []),
+        ]
     status_color = GREEN if sending else RED
     nats_label, nats_ok = nats_status(svc)
     return ui.panel(
@@ -646,6 +695,7 @@ def control_panel(ctx: Ctx):
                            style={"color": GREY, "fontSize": "11px"})] if own else []),
             *([ui.html.div("the master switch is OFF: nothing is sent for anyone", style={"color": AMBER, "fontSize": "11px", "fontWeight": "600"})]
               if ctx.strategy and master_is_off(svc) else []),
+            *strategy_row,
             *([ui.html.div(warn, style={"color": RED, "fontSize": "12px", "fontWeight": "600"})] if warn else []),
             direction="column", gap="size-150",
         ),
