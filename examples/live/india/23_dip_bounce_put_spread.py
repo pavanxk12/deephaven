@@ -999,12 +999,16 @@ def run_dipbounce_put():
 
     start_trade_listener()                                         # real fill tracking for status(), retried in the background if orders_trade is late
 
-    def stop():
-        """Square up every open position (the plugin closes short first), wait up to CLOSE_WAIT_S for the fills to bring them flat,
-        unsubscribe every portfolio this script holds, then stop the automation."""
+    def halt():
+        """algo_stop: no new entries (and no roll) from here on."""
         if not stopping:
             stopping.append(True)
         straddle_listener.stop()
+
+    def close_all(halted):
+        """Square up every open position (the plugin closes short first), wait up to CLOSE_WAIT_S for the fills to bring them flat and
+        unsubscribe every portfolio with the payload it was subscribed with. Wired by algo_closes_itself, so algo_stop(STRATEGY),
+        dipput_stop() and the console's square-up-all all run THIS. When stopping (`halted`) the fill and tick listeners stop too."""
         for name in list(state):
             pos = state[name]["position"]
             if pos is not None:
@@ -1025,12 +1029,13 @@ def run_dipbounce_put():
             if pf in payloads:
                 release(pf, payloads[pf])
         time.sleep(2.0)
-        if trade_listener[0] is not None:
-            trade_listener[0].stop()
-        tick_state[1].stop()
-        tick_jobs.put(None)
-        algo_stop(STRATEGY, unsubscribe=False, pause=False)      # the portfolios were closed and unsubscribed above
-        print(f"{STRATEGY}: stopped")
+        if halted:
+            if trade_listener[0] is not None:
+                trade_listener[0].stop()
+            tick_state[1].stop()
+            tick_jobs.put(None)
+
+    stop = algo_closes_itself(STRATEGY, close_all, halt)           # stop() == algo_stop(STRATEGY)
 
     shared = globals()
     shared["dipput_status"], shared["dipput_exit_all"], shared["dipput_stop"] = status, exit_all, stop

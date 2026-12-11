@@ -13,7 +13,7 @@
 #
 # It is one portfolio per spread, ONE `subscribe`:
 #       {"strategyname": "MultiCross", "TOKEN1": <buy>, "SIDE1": 1, "QTY1": 1, "TOKEN2": <sell>, "SIDE2": 2, "QTY2": 1, "QTY": lots,
-#        "M2M_LIMIT": .., "M2M_TARGET": .., "PRICE_DIV": 100, "PASSIVE_MAX_MODS": .., "MAX_TRIES": .., "SERVERCODE": 26286, ...}
+#        "TOKEN3".."TOKEN6": 0, "M2M_LIMIT": .., "M2M_TARGET": .., "PRICE_DIV": 100, "PASSIVE_MAX_MODS": .., "MAX_TRIES": .., "SERVERCODE": 15046, ...}
 #
 # IT IS NOT A STRATEGY. No filters, no time exit. One spread at a time.
 #
@@ -23,7 +23,7 @@
 #   spread("NIFTY", "CE", buy_off=+1, sell_off=+3)       a BULL CALL DEBIT spread (19's shape)
 #
 #   Offsets are STRIKE STEPS from the strike nearest the reference price (0 = the money, +1 one strike up).
-#   Other arguments:  qty=1 (lots)  user=4  expiry=0 (0 = nearest)  price=None (None = the straddle's Synthetic, else the future)
+#   Other arguments:  qty=1 (lots)  user=3  expiry=0 (0 = nearest)  price=None (None = the straddle's Synthetic, else the future)
 #                     m2m_limit=0  m2m_target=0  (rupees, see above)  passive_max_mods=0  max_tries=3
 #                     dry=False (dry=True prints the subscribe and sends NOTHING)
 #
@@ -49,7 +49,7 @@ def run_spread_order_test():
     from algo.ui.filters import PF_PER_USER         # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
 
     STRATEGY = "spreadtest"
-    ENGINE = {"strategyname": "MultiCross", "SERVERCODE": 26286, "ACCOUNT": "", "ALGOID": "34500"}
+    ENGINE = {"strategyname": "MultiCross", "SERVERCODE": 15046, "ACCOUNT": "", "ALGOID": "34500"}
     FEED_TABLE = "fo_market_data"
     IST = ZoneInfo("Asia/Kolkata")
 
@@ -169,7 +169,7 @@ def run_spread_order_test():
         return cb
 
     # ---- fire --------------------------------------------------------------------------------------------------------------------------
-    def spread(symbol="NIFTY", opt="PE", buy_off=-1, sell_off=1, qty=1, user=4, expiry=0, price=None,
+    def spread(symbol="NIFTY", opt="PE", buy_off=-1, sell_off=1, qty=1, user=3, expiry=0, price=None,
                m2m_limit=0, m2m_target=0, passive_max_mods=0, max_tries=3, dry=False):
         """Fire one test spread through MultiCross: leg 1 BUY (anchor, passive), leg 2 SELL (hedge, only for leg 1's fills)."""
         if state["pos"] is not None:
@@ -192,7 +192,8 @@ def run_spread_order_test():
         net = (sell_px - buy_px) if (buy_px and sell_px) else None
         payload = {**ENGINE, "TOKEN1": bt, "SIDE1": 1, "QTY1": 1, "TOKEN2": st, "SIDE2": 2, "QTY2": 1, "QTY": qty,
                    "M2M_LIMIT": int(m2m_limit), "M2M_TARGET": int(m2m_target), "PRICE_DIV": int(divisor_of(bt) or 100),
-                   "PASSIVE_MAX_MODS": int(passive_max_mods), "MAX_TRIES": int(max_tries)}
+                   "PASSIVE_MAX_MODS": int(passive_max_mods), "MAX_TRIES": int(max_tries),
+                   **{f"TOKEN{n}": 0 for n in range(3, 7)}}                   # legs 3-6 unused: token 0 = not subscribed
         print(f"\n{STRATEGY}: {legs['symbol']} {legs['opt']} spread, {qty} lot(s) x {lot or '?'}, user {user}, expiry {legs['expiry']}")
         print(f"   reference {legs['ref']:.2f} from {legs['ref_from']}; nearest strike {legs['atm_strike']:g}")
         print(f"   LEG 1  BUY  {legs['buy_strike']:g} {legs['opt']}  token {bt}  at {('%g' % buy_px) if buy_px else 'no tick yet'}  (anchor: passive at the bid)")
@@ -358,8 +359,8 @@ def run_spread_order_test():
     g["spread"], g["spread_status"], g["spread_limits"] = spread, spread_status, spread_limits
     g["spread_close"], g["spread_stop"] = spread_close, spread_stop
     print("\nMultiCross spread test ready. ALWAYS START WITH dry=True:\n"
-          "    spread(\"NIFTY\", \"PE\", buy_off=-1, sell_off=+1, qty=1, user=4, m2m_limit=-500, dry=True)   put CREDIT spread (23's shape)\n"
-          "    spread(\"NIFTY\", \"CE\", buy_off=+1, sell_off=+3, qty=1, user=4, m2m_limit=-500, dry=True)   bull call DEBIT spread (19's shape)\n"
+          "    spread(\"NIFTY\", \"PE\", buy_off=-1, sell_off=+1, qty=1, user=3, m2m_limit=-500, dry=True)   put CREDIT spread (23's shape)\n"
+          "    spread(\"NIFTY\", \"CE\", buy_off=+1, sell_off=+3, qty=1, user=3, m2m_limit=-500, dry=True)   bull call DEBIT spread (19's shape)\n"
           "then the same call with dry=False.  spread_status()  spread_limits(-200)  spread_close()  spread_stop()\n"
           "LEG 1 (buy) is the anchor, worked passively; LEG 2 (sell) is crossed only for what leg 1 has filled.\n")
 

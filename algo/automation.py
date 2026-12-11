@@ -426,6 +426,47 @@ def algo_on_close(strategy: str, callback) -> "Callable[[], None]":
     return run.nats.bridge.on_close(callback)
 
 
+def algo_closes_itself(strategy: str, close: Callable[[bool], None], halt: "Callable[[], None] | None" = None) -> Callable[[], None]:
+    """For a script that subscribes its portfolios itself (svc().send, not pf_activate), so the book does not know what to unsubscribe. One call
+    wires the script's own close into everything that stops it, the same way in every such script:
+
+        algo_stop(strategy)      halt()  ->  close(True)   ->  the automation is stopped
+        algo_unsubscribe         halt()  ->  close(True)
+        algo_exit / the console's square-up-all              close(False)  (the automation keeps running)
+
+    `halt()`  no new entries from now on (stop the signal listeners). Optional.
+    `close(stopping)`  square up what it holds, wait, unsubscribe its portfolios; when `stopping` is True also stop its own threads and listeners.
+    Neither may block forever; an exception is caught and printed (the positions may then be open). Returns `stop()`: the same as algo_stop(strategy)."""
+    run = current().get(strategy)
+    if not isinstance(run, _AlgoRun):
+        print(f"algo_closes_itself: no automation {strategy!r} is running; nothing registered")
+        return lambda: None
+    bridge = run.nats.bridge
+    stopping = []
+
+    def on_halt():
+        stopping.append(True)
+        if halt is not None:
+            try:
+                halt()
+            except Exception as e:
+                print(f"{strategy}: halt failed ({e!r})")
+
+    def on_close():
+        try:
+            close(bool(stopping))
+        except Exception as e:
+            print(f"{strategy}: closing failed ({e!r}) -- CHECK THE ENGINE, positions may be open")
+
+    bridge.on_halt(on_halt)
+    bridge.on_close(on_close)
+
+    def stop():
+        algo_stop(strategy)
+        print(f"{strategy}: stopped")
+    return stop
+
+
 def algo_exit(strategy: str, pause: bool = True) -> None:
     """Square up every portfolio this automation has touched. `pause` (default True, the old behaviour): pause each one first; False skips that step."""
     _all(strategy, "algo_exit", "exit_all", pause)

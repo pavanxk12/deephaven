@@ -285,20 +285,41 @@ def run_straddle_models():
         for model, pf in state["pfs"].items():
             steps = " -> ".join(f"{n} {'ok' if ok else 'FAILED'}" for n, ok in state["steps"].get(pf, [])) or "pending"
             m = state["m2m"].get(pf)
-            print(f"   model {model}  PF {pf}  QTY {MODELS[model]['QTY']}  M2M {('%,.0f' % m) if m is not None else '-'}"
+            print(f"   model {model}  PF {pf}  QTY {MODELS[model]['QTY']}  M2M {format(m, '+,.0f') if m is not None else '-'}"
                   f"  limit {limit_at(state['level'].get(pf, 0)) if M2M_STEP else M2MLIMIT}"
                   + (f"  next trigger {trigger_at(state['level'].get(pf, 0))}" if M2M_STEP else "") + f"  {steps}")
 
-    def straddle_models_stop():
-        """Square up and unsubscribe now (if not done yet), then stop the automation."""
+    def close_all(halted):
+        """Square up every model's portfolio, wait UNSUB_AFTER_S, unsubscribe them with the STRADDLE payload, and wait for the replies.
+        Wired by algo_closes_itself, so algo_stop(STRATEGY), straddle_models_stop() and the console's square-up-all all run THIS.
+        The trail and the 15:20 timer are stopped either way: there is nothing left to trail."""
         if state["timer"] is not None:
             state["timer"].cancel()
         state["stop"].set()
-        if not state["exited"] and state["pfs"]:
-            straddle_models_exit()
-            time.sleep(UNSUB_AFTER_S + 5)
-        algo_stop(STRATEGY, unsubscribe=False, pause=False)
-        print(f"{STRATEGY}: stopped")
+        if state["exited"] or not state["pfs"]:
+            return
+        state["exited"] = True
+        futs = []
+        for model, pf in state["pfs"].items():
+            print(f"{STRATEGY}: model {model} PF {pf}: squareup")
+            futs.append((model, pf, "squareup", svc().squareup(pf, user=USER, client=STRATEGY)))
+        _report(futs)
+        print(f"{STRATEGY}: squared up; unsubscribing in {UNSUB_AFTER_S:g}s")
+        time.sleep(UNSUB_AFTER_S)
+        _report([(model, pf, "unsubscribe", svc().send(pf, "unsubscribe", sub_payload(model, MODELS[model]["QTY"]),
+                                                       user=USER, client=STRATEGY))
+                 for model, pf in state["pfs"].items()])
+
+    def _report(futs, wait_s=15.0):
+        for model, pf, what, f in futs:
+            try:
+                ok = getattr(f.result(timeout=wait_s), "ok", False)
+            except Exception as e:
+                ok = False
+                what = f"{what} ({e!r})"
+            print(f"{STRATEGY}: model {model} PF {pf} {what} {'ok' if ok else 'FAILED'}")
+
+    straddle_models_stop = algo_closes_itself(STRATEGY, close_all)  # == algo_stop(STRATEGY)
 
     g = globals()
     g["straddle_models_status"], g["straddle_models_exit"], g["straddle_models_stop"] = (
