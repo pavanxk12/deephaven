@@ -133,7 +133,7 @@ def test_it_trades_the_nearest_future_with_the_india_plugin_fields_and_leaks_no_
     ns, app, svc, wire, saved, rel, before = start(text, name, tmp_path, monkeypatch)
     from algo.strategies import Strategy
     leaked = sorted(n for n in set(ns) - before if not n.startswith(tag) and n != f"run_{tag}" and not n.startswith("__")
-                    and n != "strategy" and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
+                    and n not in ("strategy", "strategies", "strategies_log") and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
     assert leaked == []
     assert "Asia/Kolkata" in text and "America/New_York" not in text and "TRADE_AS" not in text
     # the same engine plugin, and each script's own user (11 and 12 no longer share one: 4 and 3)

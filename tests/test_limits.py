@@ -8,7 +8,6 @@ import pytest
 from algo.automation import algo_start, pf_activate, pf_assign, pf_track
 from algo.core.limits import Limits
 from algo.strategy.guard import Guard
-from algo.ui.controls import set_sending
 from tests.test_automation import console, labels, on, wait_for  # noqa: F401  (the fixture)
 from tests.test_pf_state import PARAMS, started  # noqa: F401
 
@@ -115,10 +114,9 @@ def test_a_turnover_breach_switches_only_that_strategy_off_and_it_cannot_be_swit
     g.on_values("a", 2.5, 0)
     assert not svc.allowed("a") and svc.allowed("b") and svc.sending      # a is off; b and the master are not touched
     assert wire.sent == []                                                # turnover only stops new orders: nothing is squared up
-    assert "cannot switch ON: turnover limit" in set_sending(app, svc, "a", True)
-    app["a"].send_on()
-    assert not svc.allowed("a")                                           # a script asking for it is refused as well
-    assert g.set_limit("a", "turnover", 3) == "" and set_sending(app, svc, "a", True) == "" and svc.allowed("a")
+    assert app["a"].send_on() is False
+    assert not svc.allowed("a")                                           # switching it on is refused while the limit is breached
+    assert g.set_limit("a", "turnover", 3) == "" and app["a"].send_on() and svc.allowed("a")
 
 
 def test_an_m2m_breach_squares_up_and_unsubscribes_every_portfolio_of_the_strategy_and_switches_it_off(console):

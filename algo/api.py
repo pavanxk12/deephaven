@@ -419,12 +419,12 @@ def _close_day(straddle_n: "int | None" = None, vt: bool = False) -> None:
 
 
 def day_auto(master: str | None = None, candles: str | None = None, services: str | None = None, close: str | None = None, *, users=(3, 4), nats_ip: str | None = None,
-             nats_port: int | None = None, timeframe: str = "1min", source: str = "auto", console: bool = True, weekdays_only: bool = True,
+             nats_port: int | None = None, timeframe: str = "1min", source: str = "auto", monitor: bool = True, weekdays_only: bool = True,
              retries: int = 10, retry_s: float = 60.0, straddle: "int | bool | None" = None, vt: bool = False, stop: bool = False) -> None:
     """Start the day by itself, every trading day, at times of the exchange's clock (NSE: Asia/Kolkata, US: America/New_York):
         master    the contract master (master_build) at `master`                                      default NSE 09:00:00
         candles   candles_start(timeframe) at `candles`                                               default NSE 09:14:30
-        services  registry_start(), nats_start(...) and the console, right after the candles          default: the candles' time
+        services  registry_start(), nats_start(...) and the Monitor (the limit guard's feed and the live tables), right after the candles
         close     the end of the day at `close`, in this order: the candles are STOPPED, the straddle series is      default NSE 15:30
                   STARTED once (built from the whole day's candles), 30 seconds' wait, then the candles and straddle tables are SAVED (eod_save), then the
                   straddle and the candles are stopped. The save comes first, so the files hold the whole day; a straddle that is not running is
@@ -435,10 +435,10 @@ def day_auto(master: str | None = None, candles: str | None = None, services: st
     straddle=False leaves the straddle out of the close, straddle=1 starts the two nearest expiries (default: NSE straddle_start(0), the US none); one that is already running is not restarted.
     vt=True adds a `vt` step at the master's time that builds the variance clock from the SAVED days (vt_refresh:
                   a second most days, a minute on the weekly rho rebuild), and starts the straddle with its VT columns.
-    A container started after the close does not start the candles (they would build nothing); the master, registry, NATS and console still start.
-    At one time the steps run in this order: master, candles, registry, NATS, console. A step already due when you call it (the container came up late) runs at once;
+    A container started after the close does not start the candles (they would build nothing); the master, registry and NATS still start.
+    At one time the steps run in this order: master, candles, registry, NATS, monitor. A step already due when you call it (the container came up late) runs at once;
     one that fails (Postgres not ready, the feed not up yet) is tried again every `retry_s` seconds, `retries` times. `source` is master_build's: "auto" = Postgres,
-    then the .db3 file. `users`, `nats_ip` (default ALGO_NATS_IP) and `nats_port` are nats_start's; `console=False` leaves the console out.
+    then the .db3 file. `users`, `nats_ip` (default ALGO_NATS_IP) and `nats_port` are nats_start's; `monitor=False` leaves the Monitor out (the turnover / M2M limits are then not enforced).
     Saturdays and Sundays are skipped unless weekdays_only=False. It does not stop anything at the close: eod_auto() saves the day,
     and a restart of the container starts the next one."""
     app = _app()
@@ -461,11 +461,11 @@ def day_auto(master: str | None = None, candles: str | None = None, services: st
     steps += [Step("candles", at_candles, lambda: candles_start(timeframe), until=at_close),
               Step("registry", at_services, lambda: registry_start()),
               Step("nats", at_services, lambda: nats_start(nats_ip, nats_port, users=users))]
-    if console:
-        def open_console():
-            from algo.ui.console import Console
-            _app().run(Console())
-        steps.append(Step("console", at_services, open_console))
+    if monitor:
+        def start_monitor():
+            from algo.strategy.monitor import Monitor
+            _app().run(Monitor())
+        steps.append(Step("monitor", at_services, start_monitor))
     n_straddle = market.straddle_at_close if straddle is None else (None if straddle is False else straddle)
     if n_straddle is not None and (isinstance(n_straddle, bool) or not isinstance(n_straddle, int) or n_straddle < 0):
         raise ValueError(f"straddle must be 0, 1, 2, ... (how many expiries beyond the nearest), False or None, got {straddle!r}")
@@ -777,19 +777,6 @@ def pf_list(user: int | None = None) -> None:
         print(f"user {u}  portfolio {p}  {name or '-'}  algo {algo or '-'}  book {owner}  {created}" + (f"  {note}" if note else ""))
 
 
-def console_open(strategy: str) -> bool:
-    """Make the console window of one strategy: its own summary, net positions, messages and order book, as `<strategy>`.
-    (algo_start does this by itself while the console is running; this is for a strategy that has portfolios but was not started
-    with algo_start, such as "manual".)"""
-    c = current().get("console")
-    if c is None:
-        print("The console is not running. Start it with  app.run(algo.Console())  (scripts/03_console.py).")
-        return False
-    done = c.open(strategy)
-    print(f"{strategy.replace('-', '_').replace('.', '_')}: " + ("published" if done else "nothing to do (already there, or not a plain name)"))
-    return done
-
-
 # The functions by service, for algo_help(). Every function in FUNCTIONS must be in exactly one group (a test checks it).
 GROUPS = {
     "MASTER (contracts)": ("master_build", "contract", "contracts", "expiries", "strikes", "nearest_strikes"),
@@ -801,7 +788,6 @@ GROUPS = {
     "AUTOMATIONS (a script you write)": ("algo_start", "algo_stop", "pf_track", "pf_assign", "pf_activate", "pf_leg", "pf_mark", "pf_cooling", "pf_allowed",
                                          "algo_sending", "watch", "algo_portfolios", "algo_pause", "algo_unpause", "algo_exit", "algo_unsubscribe", "algo_on_close", "algo_closes_itself"),
     "ABSOLUTE / RELATIVE (now vs before, now vs a basket)": ("absolute", "relative", "basket", "absolute_warm", "absolute_settings"),
-    "CONSOLE (one window per strategy)": ("console_open",),
     "START THE DAY BY ITSELF": ("day_auto",),
     "STRATEGIES (one class per strategy)": ("algo_reload", "algo_resume", "algo_list", "algo_pfs", "algo_orders", "algo_counts", "algo_params", "algo_get"),
     "WHAT IS RUNNING": ("algo_status", "algo_help"),
@@ -830,7 +816,7 @@ FUNCTIONS = (master_build, contract, contracts, expiries, strikes, nearest_strik
              registry_start, registry_connect, registry_stop, pf_create, pf_register, pf_list, algo_start, algo_stop, pf_track,
              pf_assign, pf_activate, pf_leg, pf_mark, pf_cooling, pf_allowed, algo_sending, watch, algo_portfolios, algo_pause, algo_unpause, algo_exit,
              algo_unsubscribe, algo_on_close, algo_closes_itself, algo_reload, algo_resume, algo_list, algo_pfs, algo_orders, algo_counts,
-             algo_params, algo_get, console_open, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
+             algo_params, algo_get, absolute, relative, basket, absolute_warm, absolute_settings, algo_status, algo_help)
 
 
 def install(ns: dict, market: "str | None" = None, paths: Paths | None = None, level: int = logging.INFO) -> App:

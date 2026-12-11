@@ -11,6 +11,7 @@ from datetime import time as dtime
 from typing import Mapping
 from zoneinfo import ZoneInfo
 
+PF_PER_USER = 10000    # PF in the order / trade tables = user id * 10000 + portfolio number (31147 = user 3, portfolio 1147)
 FIRST_PF = 1001        # the first portfolio number anybody gets: the reference point of every numbering
 
 CONTRACT_COLUMNS: Mapping[str, str] = {

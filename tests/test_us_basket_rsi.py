@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from algo.ui.filters import PF_PER_USER
+from algo.core.config import PF_PER_USER
 from algo.series.absolute import Absolute, Relative
 from tests.test_examples import fills, listener_on, quote, candle_feed, apply_replace, inline_params, EXAMPLES, FUT, Update, console_with_services, wait_for
 from tests.test_plugins_wiring import fake_dh  # noqa: F401  (a pytest fixture)
@@ -128,7 +128,7 @@ def test_without_history_the_rsi_needs_ten_five_minute_bars_and_then_a_fall_send
     # 08's STRATEGY is "meanrevert" now, so that is the prefix it leaves in the terminal
     from algo.strategies import Strategy
     leaked = sorted(n for n in set(ns) - before if not n.startswith("meanrevert") and n != "run_meanrevert" and not n.startswith("__")
-                    and n != "strategy" and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
+                    and n not in ("strategy", "strategies", "strategies_log") and not (isinstance(ns[n], type) and issubclass(ns[n], Strategy)))   # a class script leaves its class
     assert leaked == []                                                                           # nothing that could overwrite another script's names
     feed(fake_dh, [100.0 - 0.25 * i for i in range(45)])                                          # 45 minutes = 9 five-minute bars: one short
     time.sleep(0.2)

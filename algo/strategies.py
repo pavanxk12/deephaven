@@ -23,7 +23,6 @@ from __future__ import annotations
 import ast
 import configparser
 import os
-import sys
 import threading
 import time
 from datetime import datetime, time as dtime
@@ -48,8 +47,30 @@ def strategy(name: str, market: str):
     def wrap(cls):
         cls.NAME, cls.MARKET = name, market
         REGISTRY[name] = cls
+        record(name, "loaded", cls=cls)
         return cls
     return wrap
+
+
+def record(section: str, status: str, cls=None, strategy: str = "", user: "int | None" = None) -> None:
+    """One row in the live tables `strategies_log` (every change) and `strategies` (the latest row per params section): which strategy
+    classes are loaded, running, paused or stopped. Silent where there is no Deephaven session (a test, a plain import)."""
+    try:
+        app = current()
+        w = app.shared.get("strategies_writer")
+        if w is None:
+            from deephaven import DynamicTableWriter, dtypes as dht
+            w = DynamicTableWriter({"Section": dht.string, "Strategy": dht.string, "Market": dht.string, "Class": dht.string,
+                                    "User": dht.int64, "Status": dht.string, "Changed": dht.string})
+            app.shared["strategies_writer"] = w
+            app.publish("strategies_log", w.table)
+            app.publish("strategies", w.table.last_by("Section"))
+        cls = cls or REGISTRY.get(section)
+        market = getattr(cls, "MARKET", "")
+        when = datetime.now(ZoneInfo(TIMEZONES[market])) if market in TIMEZONES else datetime.now()
+        w.write_row(section, strategy or section, market, getattr(cls, "__name__", ""), int(user or 0), status, when.strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        pass
 
 
 # ---- params.ini ---------------------------------------------------------------------------------------------------------------
@@ -312,9 +333,7 @@ class Strategy:
         self._wire()
         self._schedule_time_exit()
         running()[self.strategy] = self
-        shared = current().shared                                  # what the console needs, without importing this module
-        shared.setdefault("strategy_known", {})[self.strategy] = self.NAME
-        shared["strategy_api"] = sys.modules[__name__]
+        self._record("running" if send and self.send_on_start else "running, sending OFF")
         if self.EXPORT:
             self._ns[f"{self.EXPORT}_status"] = self.status
             self._ns[f"{self.EXPORT}_exit_all"] = self.exit
@@ -362,9 +381,13 @@ class Strategy:
             self._stop()
         finally:
             self._forget()
+            self._record("stopped")
 
     def _stop(self) -> None:
         raise NotImplementedError
+
+    def _record(self, status: str) -> None:
+        record(self.NAME, status, type(self), self.strategy, self.user)
 
     def _forget(self) -> None:
         try:
@@ -392,10 +415,12 @@ class Strategy:
 
     def pause(self) -> None:
         self.entries_paused = True
+        self._record("paused")
         print(f"{self.strategy}: PAUSED -- no new entries; open positions are still managed and exited. algo_resume({self.strategy!r})")
 
     def resume(self) -> None:
         self.entries_paused = False
+        self._record("running")
         if not self.sending and self.send_on_start:
             self._fn("nats_send")(True, client=self.strategy)
         print(f"{self.strategy}: entries allowed again")

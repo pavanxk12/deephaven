@@ -16,7 +16,7 @@ others exist.
  nats service        (sends commands; knows nothing about the data)
  registry            (hands out portfolio numbers; knows nothing about the data or NATS)
  book / bridge / algo (use the registry and NATS; read candles; indicators are the algo's own)
- console / UI         (reads and clicks; uses the others)
+ monitor              (the limit guard's feed and the live tables a UI reads; the UI itself is a separate code base)
 ```
 
 | if this stops, is busy or breaks | what happens to the others |
@@ -134,15 +134,7 @@ feed, EOD, straddle maths are untouched. Nothing here is deployed to the host or
 
 ---
 
-## The console, one window per strategy
+## The Monitor (no UI here)
 
-`app.run(algo.Console())` (needs the registry running) publishes **`operator_console`** (all strategies, with a strategy picker and a time window) and, for
-every strategy that has portfolios, **`<strategy>`**: that strategy's own **summary, net positions, message window and order book**, with the
-Pause / Square up / Subscribe toolbar (click a row first) and controls of *its* portfolios only. The positions are a native table. Starting a new algo (`algo_start(user, "name")`) opens its window by itself;
-`console_open("name")` makes one by hand.
-
-How a row finds its strategy: the registry records, for every (user, portfolio number), the strategy (the algo) that uses it. The order, trade and
-message tables carry `PF = user * 10000 + portfolio number`, so each of those rows is tagged with a `Strategy` column from the registry, live (a trade
-of a portfolio that is registered a moment later is tagged as soon as the registry row arrives). A row of an unknown portfolio has no strategy and
-shows only on the all-strategies window. Strategy names may hold letters, digits, `_ . -` only (they go into queries and table names).
-The pause / square up / subscribe state in these windows is the shared state described in `nats.md`.
+The operator console is a separate code base. `app.run(algo.Monitor())` (needs the registry; `day_auto` starts it) publishes the live tables it reads --
+`strategy_limits`, `strategy_limits_log`, `portfolio_states_log`, `pf_by_token` -- and feeds the turnover / M2M limit guard. Without it the limits are not enforced.

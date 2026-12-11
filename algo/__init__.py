@@ -22,6 +22,7 @@ from algo.strategy.book import Book
 from algo.strategy.registry import Claim, PortfolioRegistry, Registry
 from algo.strategy.bridge import Bridge
 from algo.strategy.config import BridgeConfig
+from algo.strategy.monitor import Monitor
 
 def build_info() -> str:
     """Which wheel this is, in one line. The first question to ask of a box that is not behaving."""
@@ -30,16 +31,9 @@ def build_info() -> str:
     return f"algo {VERSION} ({'market-neutral build' if MARKET == 'any' else MARKET}{where}{when})"
 
 
-def __getattr__(name):                      # the console needs deephaven.ui, so it is imported on first use
-    if name in ("Console", "ConsoleConfig"):
-        from algo import ui
-        return getattr(ui, name)
-    raise AttributeError(f"module 'algo' has no attribute {name!r}")
-
-
 __all__ = [
     "install",
     "App", "MissingDependency", "connect", "current", "reload", "MARKETS", "NSE", "US", "Market", "Paths", "Plugin",
     "Master", "Candles", "Eod", "History", "Straddle", "StraddleConfig",
-    "NatsService", "NatsConfig", "Reply", "PortfolioRegistry", "Registry", "Claim", "Book", "Bridge", "BridgeConfig", "Console", "ConsoleConfig",
+    "NatsService", "NatsConfig", "Reply", "PortfolioRegistry", "Registry", "Claim", "Book", "Bridge", "BridgeConfig", "Monitor",
 ]

@@ -66,7 +66,7 @@ class DirectionalScalpUs(UsStrategy):
         from algo import current
         from algo.comms.nats_service import NO_SERVICE
         from algo.core.timeframe import parse_timeframe
-        from algo.ui.filters import PF_PER_USER             # orders_trade's own PF column is wire-level: USER * PF_PER_USER + the book's pf (31002 = user 3, book pf 1002)
+        from algo.core.config import PF_PER_USER             # orders_trade's own PF column is wire-level: USER * PF_PER_USER + the book's pf (31002 = user 3, book pf 1002)
 
         from algo.strategies import ptime as _ptime
 

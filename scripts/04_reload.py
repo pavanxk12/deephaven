@@ -4,4 +4,4 @@ algo.reload()
 
 import algo                                                         # noqa: E402  (fresh copy)
 app = algo.connect(globals(), market="NSE")
-# ...then run 01_day.py / 02_strategy.py / 03_console.py again
+# ...then run 01_day.py / 02_strategy.py again

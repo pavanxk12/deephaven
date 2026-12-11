@@ -148,7 +148,7 @@ def test_day_auto_builds_the_nse_steps_from_the_market_defaults(session):
     plug = seen[0]
     assert isinstance(plug, DaySchedule)
     assert [(s.label, s.at) for s in plug.steps] == [("master", dtime(9, 0)), ("candles", dtime(9, 14, 30)), ("registry", dtime(9, 14, 30)),
-                                                     ("nats", dtime(9, 14, 30)), ("console", dtime(9, 14, 30)), ("close", dtime(15, 30))]
+                                                     ("nats", dtime(9, 14, 30)), ("monitor", dtime(9, 14, 30)), ("close", dtime(15, 30))]
     for s in plug.steps[:4]:
         s.run()
     assert [c[0] for c in calls] == ["master", "candles", "registry", "nats"]
@@ -157,7 +157,7 @@ def test_day_auto_builds_the_nse_steps_from_the_market_defaults(session):
 
 def test_day_auto_takes_your_times_with_or_without_seconds_and_refuses_a_wrong_order(session):
     app, calls, seen = session
-    api.day_auto("08:45", "09:10:15", "09:10:45", console=False, users=[3], nats_ip="10.0.0.5")
+    api.day_auto("08:45", "09:10:15", "09:10:45", monitor=False, users=[3], nats_ip="10.0.0.5")
     plug = seen[0]
     assert [(s.label, s.at) for s in plug.steps] == [("master", dtime(8, 45)), ("candles", dtime(9, 10, 15)), ("registry", dtime(9, 10, 45)), ("nats", dtime(9, 10, 45)), ("close", dtime(15, 30))]
     plug.steps[3].run()
@@ -225,7 +225,7 @@ def test_a_failed_save_raises_so_it_is_tried_again_and_nothing_is_stopped(sessio
 def test_close_can_be_left_out_or_moved_and_must_come_after_the_candles(session):
     app, calls, seen = session
     api.day_auto(close=False)
-    assert [s.label for s in seen[-1].steps][-1] == "console"
+    assert [s.label for s in seen[-1].steps][-1] == "monitor"
     api.day_auto(close="15:35")
     assert seen[-1].steps[-1].at == dtime(15, 35) and seen[-1].steps[1].until == dtime(15, 35)
     with pytest.raises(ValueError, match="must come after the candles"):

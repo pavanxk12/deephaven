@@ -62,7 +62,7 @@ class Nifty500Directional(IndiaStrategy):
 
         from algo import current
         from algo.comms.nats_service import NO_SERVICE
-        from algo.ui.filters import PF_PER_USER             # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
+        from algo.core.config import PF_PER_USER             # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
         from algo.core.timeframe import parse_timeframe
 
         import algo.series.absolute as absolute_module                 # the installed library crashes on a day file with a null Symbol (a token the master did not know, in an end-of-day save):

@@ -17,8 +17,7 @@ for a wheel, not in passing. Moving the pin is a separate, deliberately tested c
 job ends at the wheel in `deploy/ALGO/`.
 
 **3. Spread / limit-order / chase work is US-only** — scripts `08`, `14`, `20`, `24`, `26`. Do not
-port it to the India scripts. When touching shared code (`algo/ui/console.py`, `controls.py`,
-`bridge.py`, `automation.py`), check the India side for side effects before shipping.
+port it to the India scripts. When touching shared code (`bridge.py`, `automation.py`, `strategies.py`), check the India side for side effects before shipping.
 
 **4. Orders go out in LOTS. The unit fills come back in is NOT a constant — measure it.**
 This has now bitten us three times, in every direction.
@@ -69,6 +68,16 @@ a pre-trade `feed_price()` snapshot is only a guess and must not be used as the 
 
 ---
 
+## No UI in this repo
+
+The operator console lives in a **separate code base**. This repo has the functions and the live tables only: `algo.Monitor`
+(`algo/strategy/monitor.py`, started by `day_auto`) publishes `strategy_limits`, `portfolio_states_log`, `pf_by_token` and
+**feeds the turnover / M2M limit guard** — without it the limits are not enforced. Do not add `deephaven.ui` code here.
+The live table `strategies` (latest row per params section: loaded / running / paused / stopped; history in
+`strategies_log`) is written by `algo/strategies.py` itself.
+
+---
+
 ## Strategies are classes
 
 Every live strategy is a class on one of the bases in `algo/strategies.py` and is started with `algo_start("<params section>")`:
@@ -79,7 +88,7 @@ Every live strategy is a class on one of the bases in `algo/strategies.py` and i
 | `IndiaSelfClosing` | its own `leave()`, wait flat, unsubscribe with its payloads | 19, 23, 28 |
 | `UsStrategy` | its own limit orders (`close_out`), never a squareup | 08, 14, 20, 24, 27 |
 
-The base owns start, stop, the EXIT_AT time exit, exit-all, pause/resume, the status header and the console's strategy row; a
+The base owns start, stop, the EXIT_AT time exit, exit-all, pause/resume and the status header; a
 script's `build()` holds only its own logic and hands the base its hooks with `self.bind(...)`. **Write a new strategy the same
 way — never its own stop/status/exit wiring.** Every entry must check `self.may_enter()` (that is what `algo_pause` switches).
 `06`, `17` (plain scripts by design) and `25`, `26` (order-test tools) are not classes.
@@ -171,7 +180,7 @@ Every Deephaven symbol `algo` uses was checked against both: **nothing in `algo`
 | `deephaven.column` | `int_col` | present |
 | `deephaven.stream.kafka.consumer` | `avro_spec`, `simple_spec`, `consume`, `TableType` | present |
 | `deephaven.arrow` | `to_arrow` | present |
-| `deephaven.ui` 0.44.2 | the 27 widgets and hooks `algo/ui` uses | all present |
+| `deephaven.ui` 0.44.2 | none any more (the UI moved to its own code base) | - |
 
 That was a check of the package **source**, not an execution test — this PC has no Java, so
 `deephaven-server` cannot boot here. A real test needs Docker: pull the image, install the wheel,

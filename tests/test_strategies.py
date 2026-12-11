@@ -1,10 +1,9 @@
-"""The strategy base classes (algo.strategies) and the console's strategy buttons (algo.ui.controls)."""
+"""The strategy base classes (algo.strategies)."""
 import types
 
 import pytest
 
 from algo import strategies as st
-from algo.ui import controls
 
 
 def test_the_shared_engine_section_sits_under_a_strategys_own_engine_keys():
@@ -75,40 +74,32 @@ def test_bind_refuses_an_unknown_hook():
         s.bind(levae=print)
 
 
-# ---- the console's strategy buttons ----------------------------------------------------------------------------------------------
-def console_app(running=True):
-    seen = []
-    api = types.SimpleNamespace(**{f"algo_{a}": (lambda *x, _a=a: seen.append((_a, x))) for a in ("start", "stop", "exit", "pause", "resume")})
-    api.algo_status = lambda name: print(f"{name}: detail")
-    obj = types.SimpleNamespace(summary=lambda: "demo: sending ON, 0 open position(s)", entries_paused=True)
-    shared = {"strategy_api": api, "strategy_known": {"demo": "demo_section"}, "strategies": {"demo": obj} if running else {}}
-    return types.SimpleNamespace(shared=shared), seen
+def test_the_strategies_table_gets_a_row_per_change_and_shows_the_latest_per_section(monkeypatch):
+    import sys
+    rows, published = [], {}
+
+    class Writer:
+        def __init__(self, cols):
+            self.table = types.SimpleNamespace(last_by=lambda by: ("last_by", by))
+
+        def write_row(self, *r):
+            rows.append(r)
+
+    dh = types.ModuleType("deephaven")
+    dh.DynamicTableWriter = Writer
+    dh.dtypes = types.SimpleNamespace(string="s", int64="i")
+    monkeypatch.setitem(sys.modules, "deephaven", dh)
+    app = types.SimpleNamespace(shared={}, publish=lambda name, t: published.__setitem__(name, t))
+    monkeypatch.setattr(st, "current", lambda: app)
+    st.record("demo", "loaded", cls=Demo)
+    s, _, _ = demo()
+    s.pause()
+    s.resume.__func__                                                     # (resume would switch sending on: not called here)
+    assert published["strategies"] == ("last_by", "Section") and "strategies_log" in published
+    assert [(r[0], r[1], r[2], r[3], r[5]) for r in rows] == [("demo", "demo", "india", "Demo", "loaded"), ("demo", "demo", "india", "Demo", "paused")]
+    assert rows[1][4] == 3
 
 
-def test_a_window_shows_the_strategy_line_only_for_a_strategy_class():
-    app, _ = console_app()
-    assert controls.strategy_line(app, "demo").startswith("demo: sending ON") and controls.strategy_paused(app, "demo")
-    assert controls.strategy_line(app, "plain_script") is None and controls.strategy_line(app, None) is None
-    assert controls.strategy_line(console_app(running=False)[0], "demo") == "demo: stopped"
-    assert controls.strategy_status(app, "demo") == "demo: detail"
-
-
-def test_the_buttons_run_the_algo_functions_off_the_ui_thread():
-    app, seen = console_app()
-    jobs = []
-    for action in ("stop", "exit", "pause", "resume"):
-        assert controls.strategy_action(app, "demo", action, jobs.append) == ""
-    assert controls.strategy_action(app, "demo", "start", jobs.append) == "demo is already running"
-    for job in jobs:
-        job()
-    assert seen == [("stop", ("demo",)), ("exit", ("demo",)), ("pause", ("demo",)), ("resume", ("demo",))]
-
-
-def test_start_needs_a_stopped_known_strategy_and_starts_it_by_its_section():
-    app, seen = console_app(running=False)
-    jobs = []
-    assert controls.strategy_action(app, "demo", "stop", jobs.append) == "demo is not running (Start it)"
-    assert controls.strategy_action(app, "demo", "start", jobs.append) == ""
-    jobs[0]()
-    assert seen == [("start", ("demo_section",))]
-    assert "not a strategy class" in controls.strategy_action(app, "other", "start", jobs.append)
+def test_no_session_means_no_table_and_no_error(monkeypatch):
+    monkeypatch.setattr(st, "current", lambda: (_ for _ in ()).throw(RuntimeError("no app")))
+    st.record("demo", "loaded")

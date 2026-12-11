@@ -65,7 +65,7 @@ class StraddleModels(IndiaSelfClosing):
             return M2M_TRIGGER + k * M2M_STEP
 
         from contextlib import nullcontext
-        from algo.ui.filters import PF_PER_USER                            # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
+        from algo.core.config import PF_PER_USER                            # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
         try:
             from deephaven.execution_context import get_exec_ctx
             exec_ctx = get_exec_ctx()                                       # the checker thread has none of its own and reads tables

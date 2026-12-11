@@ -268,20 +268,6 @@ def test_by_option_can_leave_out_another_strategys_portfolios():
     assert s.by_option(keep=lambda u, p, st: False) == {}
 
 
-def test_algo_start_asks_a_running_console_for_the_strategys_window_and_a_failing_console_does_not_stop_it(console):
-    app, svc, wire = console
-    made = []
-    app.plugins["console"] = types.SimpleNamespace(open=lambda name: made.append(name))
-    assert algo_start(3, "stocks", pf_start=1001) and made == ["stocks"]
-    app.plugins["console"] = types.SimpleNamespace(open=lambda name: 1 / 0)
-    assert algo_start(3, "nifty", pf_start=2001) and "nifty" in app.plugins
-
-
-def test_console_open_says_so_when_there_is_no_console(console, capsys):
-    from algo.api import console_open
-    assert console_open("stocks") is False and "not running" in capsys.readouterr().out
-
-
 def test_a_subscribe_that_names_its_contract_as_token_is_linked_to_that_contract():
     s = PfStates()
     s.record(4, 1030, "subscribe", {"strategyname": "single", "TOKEN": 49013, "SIDE": 1, "QTY": 1}, "basket_rsi")        # the single-order strategy has no T1

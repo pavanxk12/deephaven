@@ -296,10 +296,10 @@ def test_day_auto_only_adds_the_vt_step_when_it_is_asked_for(tmp_path, monkeypat
     monkeypatch.setattr(api, "_run", lambda p: None)
     monkeypatch.setattr(api, "_app", lambda: fake_app(tmp_path))
 
-    api.day_auto(console=False)
+    api.day_auto(monitor=False)
     assert "vt" not in made["names"]
 
-    api.day_auto(console=False, vt=True)
+    api.day_auto(monitor=False, vt=True)
     assert "vt" in made["names"]
     assert made["at"]["vt"] == made["at"]["master"]
     assert made["names"].index("vt") < made["names"].index("candles")

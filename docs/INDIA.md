@@ -77,10 +77,9 @@ to the US `LimitOrder` plugin.
 
 - **No spread gate, no chase, no limit-order exits.** That whole design is US-only. Do not port it here without
   deciding to; see the project memory note.
-- **The console's square-up is the original.** `Square off all` requires every portfolio paused first and sends
-  the engine's `squareup` to each subscribed one. The console chooses this automatically because no India script
-  registers `algo_on_close` — see `square_up_mode()` in `algo/ui/controls.py`. A US box shows a different button
-  from the same build.
+- **The square-up is the engine's.** `algo_exit` / `algo_stop` send the engine's `squareup` to each subscribed
+  portfolio (or, for 19 / 23 / 28, the script's own squareup through `algo_closes_itself`). No India script closes
+  with limit orders.
 - **VT is mainly an India feature.** `straddle_at_close=0` is set for NSE and not for US, so the straddle series
   — VT's input — exists here and not there.
 

@@ -2,7 +2,7 @@
 import re
 
 from algo.core.config import NSE, US
-from algo.ui.tables import expense_formula
+from algo.strategy.tables import expense_formula
 
 
 def test_nse_rates_are_the_ones_the_owner_gave_per_crore():

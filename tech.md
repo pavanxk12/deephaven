@@ -53,10 +53,10 @@ Three rules hold the design together:
 | **candles** | turns the live feed into closed bars | `candles_start("1min", ...)` | Deephaven's listener thread (no own thread) | `candles` |
 | **straddle** | V / D straddle series per underlying and expiry, from candles | `straddle_start(0)` | one sampler thread `algo-straddle` + candle listener | `straddle_series` |
 | **eod** | saves whole tables to Parquet once a day | `eod_auto()` (or `eod_save()` now) | one thread `algo-eod` | files, `candles_hist`... on load |
-| **schedule** | starts the day by itself and closes it: master, candles, registry, NATS, console at set times; at the close saves the candles and straddle tables, then stops the straddle and candles | `day_auto()` | one thread `algo-schedule` | none of its own (it starts the others) |
+| **schedule** | starts the day by itself and closes it: master, candles, registry, NATS, monitor at set times; at the close saves the candles and straddle tables, then stops the straddle and candles | `day_auto()` | one thread `algo-schedule` | none of its own (it starts the others) |
 | **registry** | the portfolio registry: (user, number) -> strategy, name, owner | `registry_start()` | caller's (a small file append) | `portfolio_registry`, `portfolio_registry_log` |
 | **nats** | the ONE command service | `nats_start(ip, port, users=[...])` | one asyncio loop thread `algo-nats` | `cmd_queue_automated`, `nats_events`, `portfolio_state_log` |
-| **console** | the operator dashboards | `app.run(algo.Console())` | Deephaven UI render threads; redraws of the shared portfolio states are batched by one `threading.Timer` per window (`Redraw`, 0.5 s, none after the window closes) | `operator_console`, `<strategy>` |
+| **monitor** | the limit guard's feed and the live tables a UI reads | `app.run(algo.Monitor())` | table listeners on the Deephaven update thread | `strategy_limits`, `strategy_limits_log`, `portfolio_states_log`, `pf_by_token` |
 | **absolute / relative** | the history service behind `absolute()` and `relative()`: one `AbsoluteService` per session (kept in `app.shared`), a 200 MB LRU cache of per-(symbol, day) arrays, `ParquetSource` for the saved day files, and readers for today's `candles` and `straddle_series` tables (each read is kept while the table has the same row count, see "Today's rows" below) | first call of `absolute()` / `relative()` / `absolute_warm()` | none of its own: it runs on the caller's thread (the terminal, or a candle listener that holds the terminal's query context) | none |
 | **per algo**: `<name>_book`, `<name>_bridge`, `<name>` | what `algo_start` creates for one automation | your script | none of their own (the bridge uses the NATS loop) | - |
 
@@ -96,7 +96,7 @@ straddle_start(0)                   needs master + candles                (optio
 eod_auto()                          needs candles / straddle              (optional)
 registry_start()                    portfolio numbers                     (once)
 nats_start("192.168.1.130", 4222, users=[3, 4])   the command service     (once)
-app.run(algo.Console())             needs master + registry (+ strategy_events, orders_trade, orders_ack tables)
+app.run(algo.Monitor())             needs master + registry (+ the orders_trade table)
 --- then, per algo script ---
 nats_connect(user=, client=) ; registry_connect() ; algo_start(user, "name") ; ... listeners ... ; nats_send(True, client="name")
 ```
@@ -219,31 +219,21 @@ empty and each book re-adopts what it had subscribed.
 
 ---
 
-## 6. The console (`algo/ui`)
+## 6. The Monitor (`algo/strategy/monitor.py`) — no UI in this repo
 
-* Inputs: `strategy_events`, `orders_trade`, `orders_ack` (from your order bridge, via Kafka) and the live feed table; the registry and the shared state.
-* **Strategy mapping**: trade/ack/message rows carry `PF = user * 10000 + portfolio number`; they are tagged with a `Strategy` column joined live from
-  `portfolio_registry` (`PfKey = User*10000 + PF` -> `Algo`). Unknown portfolio -> null strategy (visible only on the all-strategies window).
-* **Windows**: `operator_console` (all strategies, strategy picker, time window) and `<strategy>`: **its own** summary, net positions, message window,
-  order book, controls. A new `algo_start` opens its window; `console_open("name")` by hand. Names may only hold letters, digits, `_ . -`.
-* **Net positions** are a **native table** (the browser draws it; the engine streams only the cells that changed, so a price tick costs no Python redraw). Click a row and a toolbar
-  above it acts on that row's portfolio: Pause / Resume, Square up (two clicks, only while paused), Subscribe / Unsubscribe. A State column shows RUNNING / PAUSED / SQUARED /
-  UNSUBSCRIBED. Rules kept: Square up needs Pause first; no Unsubscribe while the net position is open. Commands go through the NATS service with no client name (operator);
-  failures are written beside the buttons. The state is read from two live tables the console publishes: `portfolio_states_log` (one row per confirmed command, the table form of
-  `PfStates`) and `pf_by_option` (for every contract, the portfolio that trades it, a subscribed one first, with its strategy). A portfolio is linked to its contract by the
-  subscribe's `T1` (churning) or `TOKEN` (the single-order strategy). Rows are bigger (`density="spacious"`). Code: `fast_positions`, `fast_toolbar` in `algo/ui/console.py`.
-* **ON / OFF button** (Controls panel, `algo/ui/controls.py`): in `operator_console` it flips the service's master switch for everyone; in a strategy's own window it flips only that
-  strategy's switch (the same as `nats_send(..., client="name")`) and shows ON only when the master is on too. Pause all / Resume all / Square off all act on that strategy's portfolios only.
-* **Limits** are also a live table: `strategy_limits` (one row per strategy: both limits, turnover and M2M now, breached or not; `strategy_limits_log` keeps every change), built in `Console._limits_table` from `Limits`, the registry and `q.strategy_totals`; the strategy window shows its row, `operator_console` shows the table. One table listener feeds the guard for every strategy.
-* **Limits** (`algo/core/limits.py` numbers and latches, `algo/strategy/guard.py` the action): a strategy window has a **turnover limit (₹)** and an **M2M limit (₹)** box in its Summary,
-  changeable any time (0 = none). The console feeds the guard the strategy's whole-day turnover and gross M2M from a server-side table listener on every change, so it works with no browser open.
-  Turnover at/above its limit: that strategy's sending switch goes OFF. M2M at/below its limit (the number as typed, -5000 means -5000): its subscribed portfolios (registry algo = the strategy, each under its own user) are paused, squared up and unsubscribed
-  as operator commands, then its switch goes OFF. Either way a row goes to `nats_events` (`cmd = limit`), the window shows LIMIT BREACHED and the ON / OFF button flips to OFF. The breach is **latched**: ON (the button,
-  or `nats_send(True, client=...)`) is refused until the limit is set to a value the strategy is no longer past; changing it does not switch ON by itself. State: `<work>/state/limits.json`.
-* Memory/CPU: every table is a lazy chain; per-row text is joined, not stored; the whole-day net table per strategy is created when its window renders.
-* **Redraws.** A panel is a Python function; Deephaven re-runs it (in the one Python thread) when its state or a table it reads changes, and sends the difference to the browser.
-  `use_redraw` asks for a redraw on every portfolio-state change. Heavy panels therefore wait behind the candle work; the native positions table avoids that for price ticks.
-  Known noise: `KeyError: 'Key N not initialized'` from deephaven.ui when a state-change listener fires for a page that was closed or reloaded; it is dropped and harmless.
+The operator console was moved out to its own code base; this repo keeps only the functions and the live tables it reads.
+`app.run(algo.Monitor())` (started by `day_auto`) needs the master and the registry and publishes:
+
+* `strategy_limits` (one row per strategy: both limits, turnover and net M2M now, breached or not) and `strategy_limits_log` (every change);
+* `portfolio_states_log` (one row per confirmed command, the table form of `PfStates`) and `pf_by_token` (for every contract, the portfolio that trades it, with its strategy).
+
+Trade rows carry `PF = user * 10000 + portfolio number` and are tagged with a `Strategy` joined live from `portfolio_registry`. Query helpers: `algo/strategy/tables.py`.
+
+* **Limits** (`algo/core/limits.py` numbers and latches, `algo/strategy/guard.py` the action): set with `guard_of(app).set_limit(strategy, "turnover" | "m2m", value)` (0 = none).
+  The Monitor feeds the guard each strategy's whole-day turnover and net M2M from a server-side table listener on every change. Turnover at/above its limit: that strategy's
+  sending switch goes OFF. M2M at/below its limit: its subscribed portfolios are paused, squared up and unsubscribed as operator commands, then its switch goes OFF. Either way a
+  row goes to `nats_events` (`cmd = limit`). The breach is **latched**: ON (`nats_send(True, client=...)`) is refused until the limit is set to a value the strategy is no longer
+  past. State: `<work>/state/limits.json`. **Without the Monitor running, the limits are not enforced.**
 
 ---
 
@@ -257,8 +247,7 @@ empty and each book re-adopts what it had subscribed.
 | `/data/fo_market_data/` (the market-data folder, mounted writable) or your `eod_dir` | `candles_<day>.parquet`, `straddle_<day>.parquet` (+ `.meta.json`) |
 
 Published tables (Deephaven IDE variables): `candles`, `straddle_series`, `portfolio_registry`, `portfolio_registry_log`, `cmd_queue_automated`, `nats_events`,
-`portfolio_state_log` (the NATS service's), `strategy_limits`, `strategy_limits_log`, `portfolio_states_log`, `pf_by_option` (the console's), and the windows `operator_console` and one
-per strategy, named after it (`basket_rsi`, `nifty_rsi`, ...); after `eod_load`: `candles_<day>`, `candles_hist`, ...
+`portfolio_state_log` (the NATS service's), `strategy_limits`, `strategy_limits_log`, `portfolio_states_log`, `pf_by_token` (the Monitor's), `strategies` / `strategies_log` (every strategy class: loaded, running, paused, stopped); after `eod_load`: `candles_<day>`, `candles_hist`, ...
 
 ---
 
@@ -298,8 +287,7 @@ algo/core/      app.py plugin.py config.py pfstate.py limits.py files.py log.py 
 algo/data/      master.py candles.py store.py symbols.py
 algo/series/    straddle.py
 algo/comms/     nats_service.py
-algo/strategy/  registry.py book.py bridge.py config.py guard.py
-algo/ui/        console.py tables.py filters.py
+algo/strategy/  registry.py book.py bridge.py config.py guard.py monitor.py tables.py
 algo/           api.py (functions you type)  automation.py (functions an algo script uses)  lookup.py (contract/price lookups)
 examples/       00_services.py .. 10_us_zscore_crossorder.py   (plain scripts; 03/04/06/07/08 compute their own RSI and sizing, 10 a z-score; 07, 08 and 10 keep all their names inside one function)
 scripts/        00_install .. 05_start_day.py   (the lines you paste; 05 is the whole start-up, which the India host's init.py also runs at every container start)
@@ -352,10 +340,10 @@ Each server has its own Postgres, so each keeps its own numbers. Without the var
 
 ## Expense, net M2M and currency (the console summary)
 
-`net_positions` (algo/ui/tables.py) gives every traded instrument `M2M` = the GROSS result (realised + unrealised), `Expense` and `NetM2M = M2M - Expense`. The summary window shows, in this order: REALISED, UNREALISED, GROSS M2M (their sum), EXPENSE,
+`net_positions` (algo/strategy/tables.py) gives every traded instrument `M2M` = the GROSS result (realised + unrealised), `Expense` and `NetM2M = M2M - Expense`. The summary window shows, in this order: REALISED, UNREALISED, GROSS M2M (their sum), EXPENSE,
 NET M2M (gross less expense); the positions table has the same two columns. The expense is rupees per crore (1.0E7) of the value BOUGHT and of the value SOLD, by instrument kind, from `Market.expense_per_crore`:
 NSE futures 600 buy / 5,400 sell, options 5,625 / 20,328, equity 200 / 200 (US: none, so no expense tiles). The kind of each instrument comes from the contract master (`kind_table`: its own option, future and equity lists), and only a token the master
-does not know falls back to the symbol text ("... CE" / "... PE" option, "... FUT" future; the space matters, RELIANCE is a stock). The M2M limit is checked on the NET M2M (gross less expense) wherever the market has an expense rate (NSE); the limits table column is "M2M (NET)" and the box says "net of expense". On the rupee market the TURNOVER tile and the turnover limit box are shown and typed in LAKHS (1 lakh = 100,000; `in_lakh`, `limit_text`, `limit_value` in `algo/ui/filters.py`), while what is stored and compared is always the rupee amount; every other money figure is the actual amount (not crores or millions), with `Market.currency` (rupee for NSE, `$` for the US, whose turnover stays in dollars). The per-crore rates are only used to work out the expense. The queries were run in a real Deephaven session against hand-computed values.
+does not know falls back to the symbol text ("... CE" / "... PE" option, "... FUT" future; the space matters, RELIANCE is a stock). The M2M limit is checked on the NET M2M (gross less expense) wherever the market has an expense rate (NSE); the limits table column is "M2M (NET)" and the box says "net of expense". On the rupee market the TURNOVER tile and the turnover limit box are shown and typed in LAKHS (1 lakh = 100,000; that display now lives in the separate UI code base), while what is stored and compared is always the rupee amount; every other money figure is the actual amount (not crores or millions), with `Market.currency` (rupee for NSE, `$` for the US, whose turnover stays in dollars). The per-crore rates are only used to work out the expense. The queries were run in a real Deephaven session against hand-computed values.
 
 The console divides every price by ITS contract's own divisor, read from the contract master (the `divisor` column of `resultset_<day>`: US stocks 100, US options 10000, NSE 100), not by one number per market; `Market.price_div` is only the fallback for a token the master does not know. A fill the engine published twice (the CrossOrder plugin's) is counted once (`dedup_fills`: one row per portfolio, order number and fill number).
 
@@ -410,12 +398,6 @@ command sequence (subscribe, squareup, unsubscribe) and the limit.
 
 **Entries seen on 2026-10-22.** The z-score script (`Z_ENTRY = 3.0`) made no entry: the largest |z| of 209 futures was 1.74 (99th percentile 1.69), and an entry also needs the future's % from open and from
 VWAP in the middle 50% of its basket, which works against a 3-sigma move. How many entries a setting would give has not been measured over the saved days.
-
-## Console redraws (`algo/ui/redraw.py`)
-
-The console components redraw when the shared portfolio states change (`use_redraw`). A stop of forty portfolios was forty changes, each queuing a redraw in every open window, and a window whose
-browser session had gone could still be called ("Key N not initialized" in the Deephaven log, 114 times on 2026-10-22). `Redraw.soon()` now batches a burst into one redraw per 0.5 s per window and does
-nothing once the window is closed; a click still redraws at once. The cause of the old errors was not reproduced, so this is a mitigation; check the log after the console has been open for a while.
 
 ## Compose and servers
 

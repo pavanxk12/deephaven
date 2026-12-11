@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from algo.series.absolute import Absolute, Relative
-from algo.ui.filters import PF_PER_USER
+from algo.core.config import PF_PER_USER
 from tests.test_examples import fills, listener_on, quote, candle_feed, apply_replace, inline_params, EXAMPLES, FUT, Update, console_with_services, wait_for
 from tests.test_plugins_wiring import fake_dh  # noqa: F401  (a pytest fixture)
 from tests.test_us_basket_rsi import ALWAYS_OPEN, DAY0, MY_BASKET, basket_block, write_history

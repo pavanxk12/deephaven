@@ -1,4 +1,4 @@
-"""Table queries behind the operator console. Pure Deephaven queries: no UI, no globals, constants inline."""
+"""Live table queries: positions, strategy totals, limits, portfolio states, order book. Pure Deephaven queries, no UI."""
 from __future__ import annotations
 
 
@@ -135,20 +135,20 @@ def limits_view(strategies, limits_last, totals):
     )
 
 
-def pf_by_option(states_log, smap, per_user: int):
-    """`pf_by_option`: for every option token, the portfolio that trades it (a subscribed one first, then the latest change) with its state, tagged with its strategy.
-    `states_log` has one row per confirmed change (User, PF, Option, Subscribed, Paused, Squared, By, Cmd, AtN); it is the table version of algo.core.pfstate."""
+def pf_by_token(states_log, smap, per_user: int):
+    """`pf_by_token`: for every contract token, the portfolio that trades it (a subscribed one first, then the latest change) with its state, tagged with its strategy.
+    `states_log` has one row per confirmed change (User, PF, Token, Subscribed, Paused, Squared, By, Cmd, AtN); it is the table version of algo.core.pfstate."""
     from deephaven import agg
     latest = (
         states_log.last_by(["User", "PF"])
-        .where("!isNull(Option)")
+        .where("!isNull(Token)")
         .update_view([f"PfKey = (long) (User * {per_user} + PF)", "Rank = (Subscribed ? 1000000000000000L : 0L) + AtN"])
         .natural_join(smap, on="PfKey", joins="Strategy")
     )
-    best = latest.agg_by([agg.max_("MaxRank = Rank")], by="Option")
-    return (latest.natural_join(best, on="Option", joins="MaxRank").where("Rank == MaxRank")
-            .last_by("Option")                                         # one row per option even if two portfolios tie
-            .view(["Strategy", "Option", "User", "PF", "Subscribed", "Paused", "Squared", "By"]))
+    best = latest.agg_by([agg.max_("MaxRank = Rank")], by="Token")
+    return (latest.natural_join(best, on="Token", joins="MaxRank").where("Rank == MaxRank")
+            .last_by("Token")                                         # one row per token even if two portfolios tie
+            .view(["Strategy", "Token", "User", "PF", "Subscribed", "Paused", "Squared", "By"]))
 
 
 def dedup_fills(trades):

@@ -85,10 +85,9 @@ Every entry **and every exit** is a limit order. Nothing ever sends the engine's
 - **Per token, not per portfolio.** `position` is keyed by token; each symbol gets its own new portfolio, its own
   spread wait and its own chase, driven concurrently by `pump_pending()`.
 - **`algo_on_close`.** Every US script registers it, so `algo_exit`, `algo_stop`, the 15:45 time exit and the
-  console's button all converge on the same `close_out` — a limit order, never a squareup.
-- **The console shows `Square up all`.** Because the scripts register that hook, `square_up_mode()` selects the
-  strategy close: no pause first, and no subscribed portfolio needed. India shows the old button from the same
-  build. `CLOSE_WAIT_S` is a **ceiling** — the loop returns as soon as the fills confirm.
+  UI's button all converge on the same `close_out` — a limit order, never a squareup.
+- **Square up all is the strategy's close.** Because the scripts register that hook, a square-up-all (`algo_exit`,
+  or the separate UI's button) runs `close_out`: no pause first, and no subscribed portfolio needed. `CLOSE_WAIT_S` is a **ceiling** — the loop returns as soon as the fills confirm.
 
 ## VT
 

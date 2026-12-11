@@ -7,7 +7,7 @@ they find each other through the `App`.
 ```
 algo/
   core/        app.py (App: running plugins + published tables)   plugin.py (lifecycle, listeners, threads)
-               pfstate.py (what the commands did to each portfolio: shared by algos and the console)
+               pfstate.py (what the commands did to each portfolio: shared by the algos and the Monitor)
                limits.py (the turnover and M2M limit of each strategy, and whether it is breached)
                config.py (Market NSE/US, Paths)                    log.py   nulls.py
   data/        master.py     contract master from the dated .db3, cached      -> master
@@ -20,7 +20,6 @@ algo/
                bridge.py     the command sequence of a portfolio (retire, subscribe, pause, apply, unpause)
                config.py     the bridge's settings
                guard.py      a turnover / M2M breach: switch the strategy off (and square up its portfolios for M2M)
-  ui/          console.py    operator console, one window per strategy (same pause / squareup / tick state as the algos)  -> operator_console, <strategy>
   lookup.py    plain lookups: contract, strikes, nearest_strikes, last_price ...
   automation.py  plain functions for a script: algo_start, pf_assign, pf_activate ...
   api.py       the functions you type in the console (algo_help() lists them)
@@ -57,7 +56,7 @@ straddle_start(0)                     # nearest option expiry only; 1 = two near
   (US stocks and ETFs); a symbol with neither is skipped and named in the log (US SPX, SPXW).
 * `master_build("US")` switches the exchange (it stops plugins running for the other one); `master_build(force=True)` ignores the cache, `algo_status()` shows what is running.
 
-The console is a plugin (`scripts/03_console.py`). Running a plugin whose name is
+The Monitor (`app.run(algo.Monitor())`, started by `day_auto`) is a plugin. Running a plugin whose name is
 already running replaces it, so re-running a call is always safe. `algo.reload()` after editing the package.
 
 ## Prices and units
@@ -81,8 +80,8 @@ anywhere downstream, so there is one place where the scale can be wrong. Volume 
 eod_save()                       # today: candles_2026-10-15.parquet, straddle_2026-10-15.parquet (+ .meta.json each)
 eod_save(tables=["candles"])                                              # choose which tables
 eod_save(day="2026-10-14", folder="/data/eod")                           # another day / another folder
-# console summary: REALISED, UNREALISED, GROSS M2M, EXPENSE (NSE rates per crore), NET M2M, all as the actual amounts (turnover too, not in crores); dollars for the US. See tech.md "Expense, net M2M and currency"
-day_auto()                       # the whole day on a timer (NSE: master 09:00, candles + registry + NATS + console 09:14:30, 15:30 save of candles + straddle, then stop)
+# summary figures (the UI code base shows them): REALISED, UNREALISED, GROSS M2M, EXPENSE (NSE rates per crore), NET M2M, all as the actual amounts (turnover too, not in crores); dollars for the US. See tech.md "Expense, net M2M and currency"
+day_auto()                       # the whole day on a timer (NSE: master 09:00, candles + registry + NATS + monitor 09:14:30, 15:30 save of candles + straddle, then stop)
 eod_auto()                       # saves by itself every day, 5 minutes after the session ends (NSE 15:35, US 16:05)
 eod_auto("15:40")                # or at a time you choose;  eod_auto(stop=True) switches it off
 eod_load("2026-10-15")           # -> tables candles_20261015, straddle_20261015
@@ -167,7 +166,7 @@ read-only mount:
 | automation_rsi.py | a plain script on the services: `examples/03_algo_template.py` is the shape; the stocks logic (baskets, mid filter) is yours to write in it |
 | niftyrsi.py | `examples/06_nifty_rsi_churning.py` (5-minute RSI, your settings and `blocked` slots) or `examples/04_nifty_multistrike.py` (1-minute RSI) |
 | (new) basket strategy | `examples/07_basket_rsi_crossorder.py` (baskets ranked by % from open and VWAP, 1-minute RSI, own target/stop, the single-order strategy) |
-| dashboard_blackbox.py | `algo.Console` |
+| dashboard_blackbox.py | moved to the separate UI code base; `algo.Monitor` keeps its tables and the limit guard |
 
 The numbers that sat in the USER INPUT blocks stay as constants at the top of your script; the connection, the users and the subscribe payload
 are `nats_start(...)`, the portfolio numbers are `algo_start(...)`, and `StraddleConfig`, `Market` and `Paths` are as before.

@@ -221,13 +221,6 @@ def algo_start(user: int, strategy: str, pf_start: int = FIRST_PF, map_file: str
     except MissingDependency:
         print("algo_start: the portfolio registry is not running. Start it once with registry_start().")
         return False
-    window = app.get("console")                                  # the console, if it is running, makes this strategy its own window
-    if window is not None and hasattr(window, "open"):
-        try:
-            window.open(strategy)
-        except Exception:
-            import logging
-            logging.getLogger("algo.automation").exception("the console window of %r was not made", strategy)
     return True
 
 

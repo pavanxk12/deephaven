@@ -82,7 +82,7 @@ def run_spxw_spread_order_test():
 
     from algo import current
     from algo.comms.nats_service import NO_SERVICE
-    from algo.ui.filters import PF_PER_USER         # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
+    from algo.core.config import PF_PER_USER         # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
 
     # ---- the only fixed settings. Everything else is an argument to spread(). -------------------------------------------
     STRATEGY = "spreadtest_us"

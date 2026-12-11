@@ -45,7 +45,7 @@ def run_us_zscore():
 
     from algo import current
     from algo.comms.nats_service import NO_SERVICE
-    from algo.ui.filters import PF_PER_USER             # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
+    from algo.core.config import PF_PER_USER             # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
     from algo.core.timeframe import parse_timeframe
 
     # =============================== USER INPUT ===============================

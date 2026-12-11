@@ -23,18 +23,18 @@ Each step needs the one before it; calling them out of order gives a message tha
 then `docker compose up -d deephaven` (this restarts the container, so do it outside market hours).
 
 **On the India server this is already done at every container start.** The end of the host's `init.py` runs: `algo.install(globals(), "NSE")`, `master_build("NSE", source="auto")`
-(today's contracts from the Postgres table `resultset_<today>`, else the `.db3`), `candles_start("1min")`, `registry_start()`, `nats_start(... users=[3, 4])`, the console, `algo_status()`; each step
+(today's contracts from the Postgres table `resultset_<today>`, else the `.db3`), `candles_start("1min")`, `registry_start()`, `nats_start(... users=[3, 4])`, the Monitor, `algo_status()`; each step
 is guarded, so one failing is printed as `[algo] start-up step '...' failed` and the rest carry on. It runs once, when the container starts, with no clock logic: candles are built only from that
 moment (start the container before 09:15 for a whole day), a container left up across days keeps yesterday's master and candles (restart it each morning), and on a holiday the master step fails.
 **State in Postgres.** With `ALGO_STATE_STORE: "postgres"` under the Deephaven service's `environment:` in docker-compose.yml, the portfolio registry, the books' PF maps and the limits are kept in Postgres (tables `algo_portfolios`, `algo_pf_map`, `algo_pf_sub`, `algo_limits`)
 as well as in the JSON files in `/data/deephaven/state/`: Postgres is the main store (the old files are imported the first time) and the files are kept up to date as a backup copy, rewritten from the tables at every start. Needs the Postgres login the master already uses (`AUTOMATION_DATABASE_URL`, or `ALGO_PG_PASSWORD`); if Postgres is down at start, the registry says so and does not start (`day_auto` tries again every minute). tech.md "State in Postgres" has the details.
 
 **On a timer instead (`day_auto()`):** `day_auto()` does the same sequence by itself every trading day, at times of the exchange's clock. NSE: the master at **09:00:00**, the candles at **09:14:30**
-with the registry, NATS and the console right after them, and the end of the day at **15:30:00**, in this order: the candles are STOPPED (their table keeps the whole day), the straddle series is STARTED once (`straddle_start(0)`, nearest expiry; it is built from that table, so it holds the whole day; one that is already running is left alone), it waits 30 seconds, then the candles and straddle tables are SAVED (`eod_save`), then the straddle are stopped
+with the registry, NATS and the Monitor right after them, and the end of the day at **15:30:00**, in this order: the candles are STOPPED (their table keeps the whole day), the straddle series is STARTED once (`straddle_start(0)`, nearest expiry; it is built from that table, so it holds the whole day; one that is already running is left alone), it waits 30 seconds, then the candles and straddle tables are SAVED (`eod_save`), then the straddle are stopped
 (the save comes first, so the files hold the whole day; a straddle that is not running is skipped; a straddle started late is saved with what it has; a failed save is retried and stops nothing).
 A step whose time has passed when it is called runs at once (a container started at 10:00 runs everything at once), except the candles after 15:30; a failing step (Postgres not ready) is tried again every 60 s, 10 times; Saturdays
 and Sundays are skipped. Your own times: `day_auto("08:45", "09:10", "09:10:30", "15:35")` (master, candles, services, close), `day_auto(close=False)` leaves the end of the day out, `day_auto(straddle=False)` leaves the straddle out of it (`straddle=1` = the two nearest expiries), `day_auto(stop=True)` switches it off.
-US (New York time): the master at 09:15:00, the candles with the registry, NATS and the console at 09:29:30, the close at 16:00:00. `scripts/05_start_day.py` is `install` plus `day_auto()` to paste by hand; the host's `init.py` still runs the immediate sequence above until it is changed to call `day_auto()`.
+US (New York time): the master at 09:15:00, the candles with the registry, NATS and the Monitor at 09:29:30, the close at 16:00:00. `scripts/05_start_day.py` is `install` plus `day_auto()` to paste by hand; the host's `init.py` still runs the immediate sequence above until it is changed to call `day_auto()`.
 The immediate sequence above is also what you get by pasting the `init.py` lines by hand. Strategies are pasted afterwards and need none of it again. A restart empties the session and every strategy is OFF again.
 
 **In the console, once per session** (or as the last line of `init.py`):
@@ -319,15 +319,15 @@ for each portfolio it uses. The same number under two different users is fine. T
 
 ---
 
-## 6b. Turnover and M2M limits per strategy (the strategy's own console window)
+## 6b. Turnover and M2M limits per strategy
 
-In `<strategy>`, under the Summary tiles, there are two boxes: **Turnover limit (₹)** and **M2M limit (₹)**, both in plain rupees. Type a number in the box (commas are fine, a minus sign counts) and press **Set** or Enter: it is written to the table at that moment, and nothing is saved before; 0 or empty means no limit. They can be changed at any time. The box keeps the value, and a line under it says what is set and where the strategy stands ("limit 5,000,000, now 3,200,000 (64%)"). The M2M limit is the number as you type it, sign included: -5000 is -5000 and 50000 is 50000.
+Set a limit from the terminal: `from algo.strategy.guard import guard_of; guard_of(app).set_limit("name", "turnover", 5_000_000)` (or `"m2m"`, -5000); 0 means no limit. The M2M limit is the number as you type it, sign included. The UI code base writes the same limits.
 
-**The limits are a table.** `strategy_limits` has one live row per strategy: `Strategy, Status (ok / BREACHED / no limit), TurnoverLimit, Turnover, TurnoverUsedPct, M2MLimit, M2M, TurnoverHit, M2MHit`. The boxes write to it (every change is also a row of `strategy_limits_log`), and what the windows show is read from it: a strategy's window shows its own row to the right of the boxes, and `operator_console` (all strategies) shows the whole table. You can open `strategy_limits` in the IDE too.
+**The limits are a table.** `strategy_limits` (published by the Monitor) has one live row per strategy: `Strategy, Status (ok / BREACHED / no limit), TurnoverLimit, Turnover, TurnoverUsedPct, M2MLimit, M2M, TurnoverHit, M2MHit`; every change is also a row of `strategy_limits_log`.
 
-- **Turnover limit reached** (the strategy's whole-day turnover in rupees, buys plus sells, is at or above the limit): a red LIMIT BREACHED line is shown, a row goes to `nats_events` (`cmd = limit`) and the log, and **that strategy's sending is switched OFF** (other strategies and the master are untouched).
+- **Turnover limit reached** (the strategy's whole-day turnover in rupees, buys plus sells, is at or above the limit): a row goes to `nats_events` (`cmd = limit`) and the log, and **that strategy's sending is switched OFF** (other strategies and the master are untouched).
 - **M2M limit reached** (the strategy's live gross M2M is **at or below the limit**): every subscribed portfolio of the strategy is **paused, squared up and unsubscribed**, then its sending is switched OFF. For a loss limit type a negative number: -5000 breaches at -5000 and lower. A positive limit works the same way, so 50000 breaches whenever M2M is at or below +50,000, which includes right now unless the strategy is already above it.
-- The breach is **latched**: the ON button (and `nats_send(True, client=...)`) is refused until the limit is changed to a value the strategy is no longer past. Changing it does not switch the strategy ON by itself: press ON.
+- The breach is **latched**: `nats_send(True, client=...)` is refused until the limit is changed to a value the strategy is no longer past. Changing it does not switch the strategy ON by itself.
 - A turnover limit set below the current turnover, or an M2M limit set at or above the current M2M, breaches at once. The checks run on the server on every change of the trades, so they work with no browser open. Limits and latches are kept in `<work>/state/limits.json`.
 - The square up goes out as an operator command, so it needs the master switch ON. With the master OFF nothing can be sent, and only the log line says so.
 
@@ -376,7 +376,7 @@ master_build("NSE", source="postgres")     # the contracts from Postgres; source
 candles_start("1min")
 registry_start()
 nats_start("192.168.1.130", 4222, users=[3, 4])
-app.run(algo.Console())                    # operator_console + one <strategy> window per strategy
+app.run(algo.Monitor())                    # the limit guard's feed and the live tables (the UI is a separate code base)
 straddle_start(1)                          # optional
 eod_auto()                                 # optional
 algo_status()
