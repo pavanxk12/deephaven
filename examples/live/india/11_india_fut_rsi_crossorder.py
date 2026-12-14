@@ -1,4 +1,4 @@
-# INDIA STOCK FUTURES BASKETS + 5-MINUTE RSI + CrossOrder: 08 for the NSE. A plain script (functions, no class). Paste in the India server's terminal after the services are up (init.py).
+# INDIA STOCK FUTURES BASKETS + 5-MINUTE RSI + CrossOrder: 08 for the NSE. A strategy class (algo/strategies.py): pasting it starts it. Paste in the India server's terminal after the services are up (init.py).
 #
 #   The universe      every STOCK future in the master that has not expired (about 200; index futures are left out), taken at the NEAREST expiry. A basket entry is "SBIN FUT" = the nearest
 #                     future that has not expired, on each day: the script trades today's nearest future, and every comparison with the past uses the nearest future of THAT day,
@@ -26,10 +26,10 @@
 #                     The NATS service adds USERIDENTIFIER and user_id. The book gives the portfolio numbers; each future may use up to 100 a day.
 #   Needs             the master and the candles running for the FUTURES (candles_start(kind="FUT") is enough, no options needed), and the saved candles_<day>.parquet files for the history.
 #
-# EVERYTHING is inside the function run_meanrevert() (not named like the strategy: its console window is published under the strategy name): the terminal has ONE set of
-# names shared by every script you paste. The only names left in the terminal start with meanrevert:
-#   meanrevert_status()   meanrevert_exit_all()   meanrevert_stop()   (stop pauses, squares up and unsubscribes every portfolio, then stops; it refuses while sending is OFF)
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the console).
+# EVERYTHING is inside the class MeanRevert: pasting it starts it (its last line is algo_start("meanrevert")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("meanrevert")   -- or meanrevert_status() / meanrevert_exit_all() / meanrevert_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaStrategy, strategy
 

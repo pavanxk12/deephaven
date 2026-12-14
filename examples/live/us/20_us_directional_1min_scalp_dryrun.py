@@ -1,5 +1,5 @@
 # US BASKET + EXTREME FILTERS + CrossOrder, 1-minute scalp, DRY RUN: the same strategy as 14 (USER's "directional_1min_scalp" version, SIGNAL_BAR "1min"), with one
-# addition: DRY_RUN. A plain script (functions, no class). Paste in the US server's terminal after the services are up (init.py).
+# addition: DRY_RUN. A strategy class (algo/strategies.py): pasting it starts it. Paste in the US server's terminal after the services are up (init.py).
 #
 #   DRY_RUN = True    no order is EVER sent: enter()/leave()/release() never call send_entry/send_exit/unsubscribe, no portfolio number is ever asked of the book
 #                     (pf_assign needs sending ON to give one; this never asks it), and nats_send(True, ...) at the end is skipped so the real sending switch stays OFF.
@@ -38,8 +38,9 @@
 #                     CHASE_TRIES times; after that it is paused (cancelled) and, for an entry, unsubscribed. An EXIT is a brand-new portfolio (opposite side, NOT `squareup`); its QTY
 #                     is the REAL filled amount read from `orders_trade`, never the original target. CHECK on the US server before real money: SERVERCODE and ACCOUNT are India's values.
 #
-# EVERYTHING is inside the function run_directional(): the only names left in the terminal start with directional:
-#   directional_status()   directional_exit_all()   directional_stop()   (stop pauses, squares up and unsubscribes every portfolio, then stops; in DRY_RUN there is nothing to square up)
+# EVERYTHING is inside the class DirectionalScalpUs: pasting it starts it (its last line is algo_start("directional_1min_scalp")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("directional_1min_scalp")   -- or directional_status() / directional_exit_all() / directional_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
 # Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (DRY_RUN: nothing was ever really open).
 
 

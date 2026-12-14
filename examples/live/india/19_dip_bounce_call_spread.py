@@ -1,4 +1,4 @@
-# INDIA "OVERSOLD BOUNCE" BULL CALL SPREAD + MultiCross: a plain script (functions, no class). Paste in the India server's
+# INDIA "OVERSOLD BOUNCE" BULL CALL SPREAD + MultiCross: A strategy class (algo/strategies.py): pasting it starts it. Paste in the India server's
 # terminal after the services are up (init.py). It needs the straddle running WITH ITS VT COLUMNS -- straddle_start(0, vt=True),
 # which the script sends itself, running vt_refresh() first to build the variance clock. If a straddle is already running
 # WITHOUT the VT columns it is restarted with them (they cannot be added to a running series) -- and anything else that
@@ -48,12 +48,10 @@
 #                     than V_MIN_SESSIONS usable ones refuses the trade rather than ranking against two days -- with monthly
 #                     underlyings, keep V_CYCLES to what is really saved.
 #
-# EVERYTHING is inside the function run_dipbounce() (not named like the strategy: its console window is published under the
-# strategy name): the terminal has ONE set of names shared by every script you paste. The only names left in the terminal:
-#   dipbounce_status()   dipbounce_exit_all()   dipbounce_stop()   (stop pauses, squares up and unsubscribes every portfolio,
-#                                                                     then stops; it refuses while sending is OFF)
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about
-# it (square it up from the console).
+# EVERYTHING is inside the class DipBounce: pasting it starts it (its last line is algo_start("dipbounce")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("dipbounce")   -- or dipbounce_status() / dipbounce_exit_all() / dipbounce_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaSelfClosing, strategy
 

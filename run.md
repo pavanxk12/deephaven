@@ -338,11 +338,11 @@ send the commands; it starts OFF (`nats_send(True, client="my_algo")` switches i
 `examples/03_algo_template.py`.
 
 **Several strategies at once.** Run as many as you like, each from its own script with its own `STRATEGY` name (`nifty_sma`, `banknifty_sma` ...). Each gets its
-own book, bridge, send switch (`nats_send(True/False, client="name")`), candle listener and console window (named `<name>`); portfolio numbers never clash and
+own book, bridge, send switch (`nats_send(True/False, client="name")`), candle listener and its row in the `strategies` table (named `<name>`); portfolio numbers never clash and
 stopping or re-pasting one does not touch the others. One catch: all scripts are pasted into the same terminal, so top-level variables with the same name
 (`closes`, `ltp`, `state`, `future`, `candle_listener`, and so on) are shared and the later script overwrites the earlier one's, and a running listener then reads the other script's values.
 Give each script its own names (a prefix such as `bn_`), or put the whole script inside one function as `examples/07_basket_rsi_crossorder.py` does (its function is `run_basket_rsi`,
-not named like the strategy, because the strategy's console window is published under the strategy's name).
+as the live scripts' classes do: the terminal has one set of names).
 
 **Pasting a script again is safe.** `watch("candles", on_candle, owner=STRATEGY)` ties the listener to the strategy, so a re-paste (or `algo_stop("name")`) replaces the
 old listener instead of adding a second. Without `owner=` every paste adds another listener and your function runs once per paste. A re-paste also restarts

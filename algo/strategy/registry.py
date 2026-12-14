@@ -39,8 +39,6 @@ from algo.core.config import FIRST_PF
 from algo.core.files import replace_with_retry
 from algo.core.plugin import Plugin
 
-FIELDS = ("owner", "name", "algo", "created", "note")
-
 
 @dataclass(frozen=True)
 class Claim:

@@ -1,4 +1,4 @@
-# INDIA CASH EQUITY BASKET + EXTREME FILTERS + CrossOrder: the NIFTY 500 sub-sector version, with RTURNOVER in place of the straddle V. A plain script (functions, no class).
+# INDIA CASH EQUITY BASKET + EXTREME FILTERS + CrossOrder: the NIFTY 500 sub-sector version, with RTURNOVER in place of the straddle V. A strategy class (algo/strategies.py): pasting it starts it.
 # Paste in the India server's terminal after the services are up (init.py).
 #
 #   The universe      SECTOR_BASKETS names each basket's underlyings: the 50 NIFTY 500 sub-sectors (PSU banks apart from private banks, API/CDMO apart from formulations, and so on).
@@ -36,9 +36,10 @@
 #   The +10% target NEVER fired in 20,000+ backtested trades and the MEDIAN trade was -0.758%, i.e. the stop: the exits, not the filters, are where the rest of the money is.
 #   So: this is a thin edge that lives or dies on your real all-in cost. Run it small, and measure your actual slippage before sizing it up.
 #
-# EVERYTHING is inside the function run_nifty_500_directional(); the only names left in the terminal start with nifty_500_directional:
-#   nifty_500_directional_status()   nifty_500_directional_exit_all()   nifty_500_directional_stop()   (stop pauses, squares up and unsubscribes every portfolio, then stops; it refuses while sending is OFF)
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the console).
+# EVERYTHING is inside the class Nifty500Directional: pasting it starts it (its last line is algo_start("nifty_500_directional")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("nifty_500_directional")   -- or nifty_500_directional_status() / nifty_500_directional_exit_all() / nifty_500_directional_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaStrategy, strategy
 

@@ -1,4 +1,4 @@
-# US SPXW PUT BUTTERFLY + LimitOrder: a plain script (functions, no class). Paste in the US server's terminal after the services
+# US SPXW PUT BUTTERFLY + LimitOrder: A strategy class (algo/strategies.py): pasting it starts it. Paste in the US server's terminal after the services
 # are up (init.py). Its execution half -- LimitOrder per leg, the spread gate, the chase, exits on NEW portfolios sized from
 # CONFIRMED fills, the measured fill unit, nothing ever squared up -- is 24's, unchanged in design. See docs/US.md.
 #
@@ -52,10 +52,10 @@
 # BEFORE THIS CAN TRADE the US box needs the saved straddle history 24 also needs (filter 3, and vt_refresh()'s variance clock) --
 # 24's header explains it. Until it exists this script runs, prints why, and enters nothing.
 #
-# EVERYTHING is inside the function run_fly_us(). The only names left in the terminal:
-#   fly_us_status()   fly_us_exit_all()   fly_us_stop()
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about
-# it (close it from the console).
+# EVERYTHING is inside the class FlyUs: pasting it starts it (its last line is algo_start("fly_us")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("fly_us")   -- or fly_us_status() / fly_us_exit_all() / fly_us_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import UsStrategy, strategy
 

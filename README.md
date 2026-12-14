@@ -16,15 +16,20 @@ algo/
   series/      straddle.py   V / D straddle series                            -> straddle_series
   comms/       nats_service.py  the ONE NATS service: a queue per portfolio, switches, blocks, errors   -> nats_events, portfolio_state_log
   strategy/    book.py       the book: portfolio numbers, caps, paused, allow (state files)
+               monitor.py    the limit guard's feed and the live tables a UI reads (no UI in this repo)  -> strategy_limits, pf_by_token
+               tables.py     the table queries behind the Monitor
                registry.py   portfolio numbers, unique per user, with strategy and name         -> portfolio_registry
                bridge.py     the command sequence of a portfolio (retire, subscribe, pause, apply, unpause)
                config.py     the bridge's settings
                guard.py      a turnover / M2M breach: switch the strategy off (and square up its portfolios for M2M)
   lookup.py    plain lookups: contract, strikes, nearest_strikes, last_price ...
   automation.py  plain functions for a script: algo_start, pf_assign, pf_activate ...
+  strategies.py  the strategy base classes (IndiaStrategy, IndiaSelfClosing, UsStrategy) and the algo_* functions that drive them  -> strategies
   api.py       the functions you type in the console (algo_help() lists them)
 tests/         pure logic and wiring, runs without Deephaven:  python -m pytest
 scripts/       the few lines you paste each day
+examples/      the services and the low-level API; examples/live/ holds the strategies that run (examples/README.md)
+tools/         the wheel build and the history converters
 ```
 
 Pure logic (candle aggregation, ltt parsing, straddle maths, command sequences) is separate from the Deephaven wiring and covered by tests. Deephaven queries are not testable outside a
@@ -154,22 +159,12 @@ read-only mount:
 **Before the first run copy the old state files** (`/data/stocks_pf.json`, `/data/stocks_pf_sub.json`) to
 `/data/deephaven/state/pf_map.json` and `pf_sub.json`. Without them portfolio numbering restarts at `pf_start`.
 
-## Where the old scripts went
+## Strategies
 
-| old | now |
-|---|---|
-| masterbuild.py | `algo.Master` |
-| candles.py | `algo.Candles` |
-| indicators.py | not in the package: a script computes its own from the candles |
-| straddle.py | `algo.Straddle` |
-| eod.py / bod.py | `eod_save()` / `eod_auto()` / `eod_load()` (`algo.Eod`, `algo.History`) |
-| automation_rsi.py | a plain script on the services: `examples/03_algo_template.py` is the shape; the stocks logic (baskets, mid filter) is yours to write in it |
-| niftyrsi.py | `examples/06_nifty_rsi_churning.py` (5-minute RSI, your settings and `blocked` slots) or `examples/04_nifty_multistrike.py` (1-minute RSI) |
-| (new) basket strategy | `examples/07_basket_rsi_crossorder.py` (baskets ranked by % from open and VWAP, 1-minute RSI, own target/stop, the single-order strategy) |
-| dashboard_blackbox.py | moved to the separate UI code base; `algo.Monitor` keeps its tables and the limit guard |
-
-The numbers that sat in the USER INPUT blocks stay as constants at the top of your script; the connection, the users and the subscribe payload
-are `nats_start(...)`, the portfolio numbers are `algo_start(...)`, and `StraddleConfig`, `Market` and `Paths` are as before.
+Every live strategy is a class on a base in `algo/strategies.py` and is started with `algo_start("<params section>")`; `algo_status`, `algo_exit`, `algo_pause`, `algo_resume`,
+`algo_stop`, `algo_list`, `algo_pfs`, `algo_orders`, `algo_counts`, `algo_params`, `algo_reload` and `algo_get` work the same for all of them, and the live table `strategies` shows which
+are loaded, running, paused or stopped. Their settings are in `examples/live/<market>/params.ini`: one section each, plus one shared `[engine]` section (server, account, algo id).
+The list, and how to write a new one, is in [examples/README.md](examples/README.md) and CLAUDE.md.
 
 ## Behaviour to know about
 

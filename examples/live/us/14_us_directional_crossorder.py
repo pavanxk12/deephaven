@@ -1,4 +1,4 @@
-# US BASKET + EXTREME FILTERS + CrossOrder: the US version of 13. A plain script (functions, no class). Paste in the US server's terminal after the services are up (init.py).
+# US BASKET + EXTREME FILTERS + CrossOrder: the US version of 13. A strategy class (algo/strategies.py): pasting it starts it. Paste in the US server's terminal after the services are up (init.py).
 #
 #   The basket        BASKETS = {"tech": [...], "chips": [...], "other": [...]}: named sector baskets. A symbol is ranked against the OTHERS of its own basket only (each saved in baskets.txt too).
 #   The signal        at the end of every SIGNAL_BAR bar (the candle that ends it: :05, :10, :15 ...), for each stock that has no position, four filters in this order:
@@ -33,10 +33,10 @@
 #                     fill_price, PF), never the original target -- so a partially filled entry is still closed exactly. The book gives the portfolio numbers; each stock may use up to 100 a day.
 #                     CHECK on the US server before real money: SERVERCODE and ACCOUNT are India's values.
 #
-# EVERYTHING is inside the function run_directional() (not named like the strategy: its console window is published under the strategy name): the terminal has ONE set of
-# names shared by every script you paste, so top-level `step` or `closes` would overwrite another running script's. The only names left in the terminal start with directional:
-#   directional_status()   directional_exit_all()   directional_stop()   (stop pauses, squares up and unsubscribes every portfolio, then stops; it refuses while sending is OFF)
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the console).
+# EVERYTHING is inside the class DirectionalUs: pasting it starts it (its last line is algo_start("directional")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("directional")   -- or directional_status() / directional_exit_all() / directional_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 
 from algo.strategies import UsStrategy, strategy

@@ -1,4 +1,4 @@
-# INDIA "OVERSOLD BOUNCE" PUT CREDIT SPREAD + MultiCross: a plain script (functions, no class). Paste in the India server's
+# INDIA "OVERSOLD BOUNCE" PUT CREDIT SPREAD + MultiCross: A strategy class (algo/strategies.py): pasting it starts it. Paste in the India server's
 # terminal after the services are up (init.py). It needs the straddle running WITH ITS VT COLUMNS -- straddle_start(0, vt=True),
 # which the script sends itself if nothing is running -- and vt_refresh() to have built the variance clock before the open.
 #
@@ -56,10 +56,10 @@
 # MARGIN, not max loss: SPAN blocks about Rs 40,000 against a 100-point NIFTY vertical whose own worst case is about Rs 4,400.
 # One position at a time, so one lot of that margin funds the whole book.
 #
-# EVERYTHING is inside the function run_dipbounce_put(). The only names left in the terminal:
-#   dipput_status()   dipput_exit_all()   dipput_stop()
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about
-# it (square it up from the console).
+# EVERYTHING is inside the class DipPut: pasting it starts it (its last line is algo_start("dipput")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("dipput")   -- or dipput_status() / dipput_exit_all() / dipput_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaSelfClosing, strategy
 

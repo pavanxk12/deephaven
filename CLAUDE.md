@@ -194,7 +194,7 @@ That was a check of the package **source**, not an execution test — this PC ha
 python -m pytest -q
 ```
 
-**921 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
+**882 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
 tick-exit test in `test_india_fut.py`, and one Postgres backup test. Treat any *other* failure as yours.
 
 `tests/conftest.py` **fakes Deephaven**, so a green suite says nothing about compatibility with a

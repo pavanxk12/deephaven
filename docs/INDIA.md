@@ -19,7 +19,7 @@ Last checked: 2026-12-03.
 ## Containers on 130
 
 ```
-algofusion-deephaven         :10000   the session: master, candles, straddle, registry, NATS, console
+algofusion-deephaven         :10000   the session: master, candles, straddle, registry, NATS, monitor
 algofusion-nats              :4222    :8222 monitoring
 algofusion-kafka             :9092-9095
 algofusion-schema-registry   :8081
@@ -116,6 +116,6 @@ of `D`, which moves `w` by 3–4% on a near expiry.
 ```bash
 curl -s http://127.0.0.1:8081/subjects                      # all four subjects must be there
 curl -s http://127.0.0.1:8222/connz?subs=detail             # who is subscribed to cmd.hft.>
-docker logs algofusion-deephaven --since 1h 2>&1 | grep -aE 'WARNING|console failed|Stopping due to errors'
+docker logs algofusion-deephaven --since 1h 2>&1 | grep -aE 'WARNING|monitor failed|Stopping due to errors'
 python -c "import algo; print(algo.build_info())"           # which wheel this box has
 ```

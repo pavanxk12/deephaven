@@ -1,4 +1,4 @@
-# US "OVERSOLD BOUNCE" PUT CREDIT SPREAD on SPXW + LimitOrder: a plain script (functions, no class). Paste in the US server's
+# US "OVERSOLD BOUNCE" PUT CREDIT SPREAD on SPXW + LimitOrder: A strategy class (algo/strategies.py): pasting it starts it. Paste in the US server's
 # terminal after the services are up (init.py). It is the US twin of india/23_dip_bounce_put_spread.py: the SAME five filters and
 # the SAME two straddle-point exits (VT and the drop), on the US market's OWN execution -- every entry and every exit is a
 # LimitOrder on its own portfolio, spread-gated and then chased, and NOTHING is ever squared up. See docs/US.md.
@@ -46,7 +46,7 @@
 #   * An EXIT is a BRAND-NEW portfolio on the opposite side, sized from CONFIRMED FILLS (filled[pf] - closed), never the entry
 #     portfolio's `squareup`. The LimitOrder plugin's squareup order cannot be modified, so a squareup could not be chased.
 #   * algo_on_close is registered, so the console's / the UI's "Square up all", algo_exit, algo_stop and the 15:45 time exit all
-#     converge on the same close_out() -- limit orders, never a squareup. This is also what makes the console show the US button.
+#     converge on the same close_out() -- limit orders, never a squareup.
 #
 # THE LEGS ARE SEQUENTIAL, NOT SIMULTANEOUS -- the one place 24 differs from 19 and 23 in the ORDER half, and it is deliberate:
 #
@@ -89,10 +89,10 @@
 # MARGIN: a defined-risk vertical, so the worst case is (width - credit) x the multiplier. A 10-point SPXW spread taken for 5 is
 # 500 dollars of risk per lot. One position at a time, so one lot of that margin funds the whole book.
 #
-# EVERYTHING is inside the function run_dipbounce_put_us(). The only names left in the terminal:
-#   dipput_us_status()   dipput_us_exit_all()   dipput_us_stop()
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about
-# it (close it from the console).
+# EVERYTHING is inside the class DipPutUs: pasting it starts it (its last line is algo_start("dipput_us")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("dipput_us")   -- or dipput_us_status() / dipput_us_exit_all() / dipput_us_stop()
+#   stop closes every position with this strategy's own limit-order exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (close it from the operator UI).
 
 from algo.strategies import UsStrategy, strategy
 

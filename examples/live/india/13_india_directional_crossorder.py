@@ -1,4 +1,4 @@
-# INDIA STOCK FUTURES BASKET + EXTREME FILTERS + CrossOrder: 11 without the RSI. A plain script (functions, no class). Paste in the India server's terminal after the services are up (init.py).
+# INDIA STOCK FUTURES BASKET + EXTREME FILTERS + CrossOrder: 11 without the RSI. A strategy class (algo/strategies.py): pasting it starts it. Paste in the India server's terminal after the services are up (init.py).
 #
 #   The universe      SECTOR_BASKETS names each basket's underlyings (e.g. "bank", "fin"); "SBIN FUT" = the nearest future of each day, among those that have not expired.
 #   The signal        at the end of every SIGNAL_BAR bar (the candle that ends it: :05, :10, :15 ...), for each stock that has no position, four filters in this order:
@@ -24,9 +24,10 @@
 #   The order         a NEW portfolio for every trade: ONE `subscribe` with the CrossOrder fields, as for 11:
 #                     {"strategyname": "CrossOrder", "TOKEN": <the future>, "SIDE": 1|2, "QTY": n lots, "SERVERCODE": 15046, "ACCOUNT": "PRO", "ALGOID": "1"}
 #
-# EVERYTHING is inside the class Directional; start it with algo_start("directional"). Control it like every strategy:
-#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("directional") -- or directional_status() / _exit_all() / _stop()
-# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the console).
+# EVERYTHING is inside the class Directional: pasting it starts it (its last line is algo_start("directional")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("directional")   -- or directional_status() / directional_exit_all() / directional_stop()
+#   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
+# Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaStrategy, strategy
 

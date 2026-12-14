@@ -15,7 +15,7 @@ registry_start()                                    # the portfolio numbers
 nats_start("192.168.1.130", 4222, users=[3, 4])     # the commands, for every user that will send
 algo_status()
 ```
-By itself, on a timer: `day_auto()` (NSE: master 09:00:00, candles + registry + NATS + console 09:14:30, 15:30 save of the candles and straddle tables then stop of the straddle and candles; `day_auto("08:45", "09:10", "09:10:30", "15:35")`
+By itself, on a timer: `day_auto()` (NSE: master 09:00:00, candles + registry + NATS + monitor 09:14:30, 15:30 save of the candles and straddle tables then stop of the straddle and candles; `day_auto("08:45", "09:10", "09:10:30", "15:35")`
 for your own times, `day_auto(stop=True)` to switch it off; run.md section 0).
 Calling any of these again does no harm to the NATS service and the registry (they say "already running"). `candles_start` and `master_build`
 start over when called again, so run them once.
@@ -108,9 +108,9 @@ params = {...}                                       # your own order parameters
 pf_activate(a, "CALL", params)                       # THE NATS SERVICE: [retire old] subscribe, pause, apply, unpause. Returns at once.
 nats_send(True, client="stocks")                     # switch THIS automation on;  nats_send(False, client="stocks") stops only it
 pf_leg("stocks", token)  pf_cooling("stocks", token, 30)  algo_sending("stocks")     # quick checks for use inside your listener
-pf_allowed("stocks", token)                                       # False while the console has this slot UNTICKED (pf_assign then gives None)
-# The console and your algo share one state: what the algo pauses / squares up shows on the console, and a Pause, Square up or untick on the
-# console reaches the algo (a pause stands, a square up lets the slot restart, an untick blocks it). See nats.md "One state for the algos and the console".
+pf_allowed("stocks", token)                                       # False while the operator UI has this slot UNTICKED (pf_assign then gives None)
+# The operator UI and your algo share one state: what the algo pauses / squares up shows in the UI, and a Pause, Square up or untick in the
+# UI reaches the algo (a pause stands, a square up lets the slot restart, an untick blocks it). See nats.md "One state for the algos and the console".
 algo_portfolios("stocks")                            # its portfolios as a table;  algo_exit("stocks"), algo_pause("stocks") ... for all of them
 ```
 `examples/03_algo_template.py` is a complete one to copy; `examples/04_nifty_multistrike.py` is your multi-strike NIFTY script.
