@@ -91,6 +91,8 @@ Every live strategy is a class on one of the bases in `algo/strategies.py` and i
 The base owns start, stop, the EXIT_AT time exit, exit-all, pause/resume and the status header; a
 script's `build()` holds only its own logic and hands the base its hooks with `self.bind(...)`. **Write a new strategy the same
 way — never its own stop/status/exit wiring.** Every entry must check `self.may_enter()` (that is what `algo_pause` switches).
+**Ticks come only from the shared Hub** (`algo/strategy/hub.py`): `self.follow_ticks(on_tick, columns, feed, FEED_TABLE)` and
+`sub.track(token, on)`. Never open a strategy's own listener, `input_table` or `where_in` on the price feed; `algo_hub()` shows its timings.
 `06`, `17` (plain scripts by design) and `25`, `26` (order-test tools) are not classes.
 
 The engine's shared fields (server, account, algo id; on US also the plugin and MAX_TRIES) live once in the `[engine]` section
@@ -194,7 +196,7 @@ That was a check of the package **source**, not an execution test — this PC ha
 python -m pytest -q
 ```
 
-**882 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
+**888 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
 tick-exit test in `test_india_fut.py`, and one Postgres backup test. Treat any *other* failure as yours.
 
 `tests/conftest.py` **fakes Deephaven**, so a green suite says nothing about compatibility with a

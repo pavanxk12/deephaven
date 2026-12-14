@@ -428,52 +428,17 @@ class Nifty500Directional(IndiaStrategy):
                     if div:
                         tick_exit(tok, pos, float(ltp) / float(div))
 
-        tick_jobs = queue.Queue()                                      # Deephaven refuses an input-table edit made from inside a listener or a callback
-
-        def tick_worker():
-            """Adds / removes the tokens of open positions, one at a time and in order, outside any listener."""
-            while True:
-                item = tick_jobs.get()
-                if item is None:
-                    return
-                token, on = item
-                if not tick_state:
-                    continue
-                try:
-                    from deephaven import new_table
-                    from deephaven.column import int_col
-                    with exec_ctx:
-                        (tick_state[0].add if on else tick_state[0].delete)(new_table([int_col("token", [token])]))
-                except Exception as e:
-                    print(f"{STRATEGY}: tick exits: token {token} could not be {'added' if on else 'removed'} ({e})")
-
         def tick_track(token, on):
-            """Add / remove a token to the set whose ticks are followed. Only queued here: it is done by the worker."""
+            """Follow / stop following a token' ticks through the shared Hub."""
             if tick_state:
-                tick_jobs.put((int(token), bool(on)))
+                tick_state[0].track(token, on)
 
         def tick_start():
             if not TICK_EXITS or (TARGET_PCT is None and STOP_PCT is None):
                 return
             try:
-                feed = globals().get(FEED_TABLE)
-                if feed is None:
-                    raise RuntimeError(f"no table {FEED_TABLE!r} in this session")
-                from deephaven import dtypes, input_table
-                from deephaven.table_listener import listen
-                keys = input_table(col_defs={"token": dtypes.int32}, key_cols="token")
-                ticks = feed.where_in(keys, "token").where("ltp > 0").view(["token", "ltp"])
-                old = current().shared.setdefault("tick_handles", {}).pop(STRATEGY, None)
-                if old is not None:
-                    old.stop()
-                handle = listen(ticks, on_tick)
-                current().shared["tick_handles"][STRATEGY] = handle
-                old_jobs = current().shared.setdefault("tick_workers", {}).pop(STRATEGY, None)
-                if old_jobs is not None:
-                    old_jobs.put(None)
-                current().shared["tick_workers"][STRATEGY] = tick_jobs
-                tick_state[:] = [keys, handle]
-                threading.Thread(target=tick_worker, name=f"{STRATEGY}-tick-keys", daemon=True).start()
+                sub = self.follow_ticks(on_tick, ["token", "ltp"], globals().get(FEED_TABLE), FEED_TABLE)    # the shared Hub: one filter and one listener for every strategy
+                tick_state[:] = [sub]
                 print(f"{STRATEGY}: target and stop-loss are checked on every price tick of {FEED_TABLE} (and on each candle as the backup)")
             except Exception as e:
                 tick_state.clear()
@@ -649,7 +614,7 @@ class Nifty500Directional(IndiaStrategy):
             return trade_listener[0]
 
         def report():
-                for token, p in position.items():
+            for token, p in position.items():
                 print(f"   {symbol_of[token]:16} {'LONG' if p['side'] == 1 else 'SHORT'} {p['qty']} share(s) ordered, filled {filled.get(p['pf'], 0) if trade_listener[0] else '?'} entry {p['entry']:g} now {last_px.get(token, float('nan')):g} PF {p['pf']} {p['state']}")
 
         tick_start()
@@ -662,8 +627,7 @@ class Nifty500Directional(IndiaStrategy):
                 trade_listener[0].stop()
             listener.stop()
             if tick_state:
-                tick_state[1].stop()
-                tick_jobs.put(None)
+                tick_state[0].stop()
 
         self.counts = counts
         self.bind(positions=lambda: position, leave=leave, label=lambda t: symbol_of[t], report=report,

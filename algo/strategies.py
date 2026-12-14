@@ -227,6 +227,14 @@ class Strategy:
         """A set of threading.Timer the script keeps itself: the stop cancels them too."""
         self._timer_sets.append(timers)
 
+    def follow_ticks(self, fn: Callable, columns, feed=None, feed_name: "str | None" = None):
+        """Follow the price feed through the shared Hub, never with a listener of this strategy's own: fn(update, is_replay) gets only the
+        tokens this strategy tracks (`sub.track(token)`), with the added() / modified() a Deephaven update has. Stopped with the strategy."""
+        from algo.strategy.hub import hub_of
+        sub = hub_of(current(), feed_name or self.P.get("FEED_TABLE", "fo_market_data"), feed).subscribe(self.strategy, fn, columns)
+        self.on_teardown(sub.stop)
+        return sub
+
     def build(self) -> None:
         raise NotImplementedError
 
@@ -728,6 +736,23 @@ def algo_params(name: str, **changes) -> "dict | Strategy | None":
     return algo_start(s.NAME, **{**{k: v for k, v in s.P.items() if k in changes}, **changes})
 
 
+def algo_hub(feed_name: str = "fo_market_data") -> "dict | None":
+    """The shared tick Hub: who follows how many tokens, and the timings (p50 / p95 / p99 / max ms) of its decode and of every strategy's callback."""
+    hub = current().shared.get("hubs", {}).get(feed_name)
+    if hub is None:
+        print(f"no tick hub on {feed_name}: no strategy follows its ticks yet")
+        return None
+    st = hub.stats()
+
+    def t(x):
+        return "-" if not x.get("n") else f"p50 {x['p50_ms']:.3f}  p95 {x['p95_ms']:.3f}  p99 {x['p99_ms']:.3f}  max {x['max_ms']:.3f} ms  (n {x['n']})"
+    print(f"hub on {st['feed']}: {st['tokens_followed']} token(s) followed, {st['updates']} update(s), {st['rows']} row(s); columns {st['columns']}")
+    print(f"   decode    {t(st['decode'])}")
+    for name, sub in st["subscribers"].items():
+        print(f"   {name:14} {sub['tokens']:4d} token(s)  errors {sub['errors']}  callback {t(sub['callback'])}")
+    return st
+
+
 def algo_get(name: str) -> "Strategy | None":
     """The running strategy object itself."""
     s = _find(name)
@@ -737,4 +762,4 @@ def algo_get(name: str) -> "Strategy | None":
 
 
 FUNCTIONS = (algo_start, algo_stop, algo_reload, algo_exit, algo_pause, algo_resume, algo_unpause, algo_list, algo_status, algo_pfs,
-             algo_orders, algo_counts, algo_params, algo_get)
+             algo_orders, algo_counts, algo_params, algo_get, algo_hub)

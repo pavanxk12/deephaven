@@ -287,7 +287,7 @@ algo/core/      app.py plugin.py config.py pfstate.py limits.py files.py log.py 
 algo/data/      master.py candles.py store.py symbols.py
 algo/series/    straddle.py
 algo/comms/     nats_service.py
-algo/strategy/  registry.py book.py bridge.py config.py guard.py monitor.py tables.py
+algo/strategy/  registry.py book.py bridge.py config.py guard.py monitor.py tables.py hub.py
 algo/           api.py (functions you type)  automation.py (functions an algo script uses)  lookup.py (contract/price lookups)
 examples/       00_services.py .. 10_us_zscore_crossorder.py   (plain scripts; 03/04/06/07/08 compute their own RSI and sizing, 10 a z-score; 07, 08 and 10 keep all their names inside one function)
 scripts/        00_install .. 05_start_day.py   (the lines you paste; 05 is the whole start-up, which the India host's init.py also runs at every container start)
@@ -443,6 +443,21 @@ its 250 ms budget: every table in the update cycle waits for the slowest batch. 
 | `absolute()` / `relative()` | call ms, split into `size_cached` hits (same row count), live table reads after a new batch, and master / Parquet lookups |
 | Registry, `PfStates`, Monitor, EOD | Postgres upsert and transaction ms and the retry and error count (when `ALGO_STATE_STORE=postgres`), `PfStates` notification time, the Monitor's limit-evaluation time, `eod_save()` duration and file size |
 
+**Baseline 1: the update graph on 130, read from its own log (2026-12-14).** Deephaven's `PeriodicUpdateGraph` already logs the update graph's cycle time every second, so a first update-thread
+baseline costs nothing and needs no hook: `docker logs --since 4h algofusion-deephaven | grep 'Update Graph Processor cycleTime'`. Taken 08:54 to 12:48 IST (market open), the deployed wheel
+`20261211.1+india` (the old console and its joins live, the `dipput` and `straddle_models` strategies running, all 92,488 instruments in the candles), container at 21% CPU and 4.5 of 16 GiB:
+
+| 12,767 cycles | ms |
+|---|---|
+| mean / p50 | 52.4 / 48.9 |
+| p95 / p99 / p99.9 | 70.7 / 95.3 / 161.9 |
+| max | 3,611.7 (12:03 IST); 2 cycles over a second in all (the other: 1,101 at 10:21 IST) |
+| cycles over 100 / 250 / 500 / 1000 ms | 94 / 6 / 4 / 2 |
+
+So the update thread used about 5% of its one-second cycle on a normal minute, and the candle path logged **no** slow-batch warning (over 250 ms) in those 4 hours. The few long cycles
+(the worst 3.6 s at 12:03, 1.1 s at 10:21, 0.93 s at 11:44, all IST) have not been attributed to anything yet; finding what ran then is the first job for the hooks below. This is one morning on one
+host: the 2026-10-19 figure above was measured with a different load, and neither number says what a busier day or more strategies will do.
+
 **Order of work.**
 
 1. Add the timing hooks to the hot paths first, before any Hub code: the candle batch handler (keep `SLOW_BATCH_MS`, add the percentiles), the strategies' `orders_*` and tick listeners, and
@@ -452,20 +467,85 @@ its 250 ms budget: every table in the update cycle waits for the slowest batch. 
 3. Only then decide how much of the Hub below is justified; its Step 0 is this baseline.
 4. After that, every strategy and service added gets its row in the tables above and a baseline of its own.
 
-## Planned: the Hub (one listener per shared order table) — to be built
+## Cheaper price joins in `algo/strategy/tables.py` — measured on 130, approach 1+2 built
 
-**Status: designed, not built.** Nothing below exists in the code yet; this is the plan to execute. Items marked **[verify on a box]** have not been checked: this PC has no Java, so no
+**What is there now.** `net_positions` and `strategy_totals` each end in their own `natural_join(feed.view(["TokenL = (long) token", "ltp"]), on="TokenL", joins="LtpRaw = ltp")`: a handful of
+traded tokens on the left, the **whole price feed on the right** (37,439 tokens on the India host). Each of those joins, and the `(long) token` view under it, is a separate node in the update
+graph, and the right side's every tick is processed by it even though almost none of those tokens is traded. Only `strategy_totals` is used in this repo now (the Monitor, which feeds the
+limit guard); `net_positions` and `order_book` are the separate UI's queries and would add their own join per window.
+
+**Better approaches, to try in this order.**
+
+1. **Pre-filter the feed before joining.** Narrow `fo_market_data` to the tokens that actually appear in the trades (`TokenL`) with a `where_in` on the traded-token set, and join against that, so
+   unrelated tick updates across the other tokens never reach the position joins. The filter node still looks at each tick, but cheaply (a set lookup) and before the `(long) token` formula
+   and the join.
+2. **One shared joined table.** Do the join **once** on a narrow price view (token + ltp only, for the traded tokens), and derive every per-strategy and per-window view and every `agg_by`
+   total from that single node, instead of each view calling `natural_join(fo_market_data, ...)` itself. The cost then stays flat however many views or windows read the prices.
+3. **Throttle the display.** The risk side (the limit guard's M2M) must stay live. Figures that are only shown (a UI's M2M and totals) do not need every tick: use `snapshot_when` on a
+   periodic trigger table (for example once a second), so the update thread recomputes them on a timer instead of on every tick.
+4. **`multi_join` for several lookups on the same keys.** Where a query joins more than one reference table on the same key (`symbols`, `kinds`, `divisors`, the feed), one `multi_join` replaces
+   the chain of separate joins.
+
+**Measured on 130, 2026-12-14, market open** (wheel `20261211.1+india`: the old console live with these same queries). Each variant was built in the live session
+from a separate client on the console's own tables, for one 60 s interval of Deephaven's update-performance log each, with **six consumers** (three copies of
+`net_positions` + `strategy_totals`, as three windows would have). The feed had 37,461 tokens and about 10,200 modified rows a second; 36 tokens were traded.
+The cost is the engine's own `UsageNanos` of the nodes each variant created:
+
+| variant | nodes | update work | feed rows processed |
+|---|---|---|---|
+| A: as the code was (every consumer joins the whole feed) | 17 | **22.4 ms/s** (each feed join 3.4 to 3.8 ms/s) | 69,788/s |
+| B: approaches 1 + 2 (the feed narrowed to the traded tokens once, shared) | 14 | **1.05 ms/s** (the one filter node 0.52 ms/s; each join behind it 5 to 20 rows/s) | 10,377/s |
+| C: B + approach 3 (`snapshot_when` once a second) | 21 | **1.36 ms/s** | 10,672/s |
+
+* **B is 21 times cheaper than A** and stays flat as consumers are added: only the one filter node reads the whole feed.
+* **C did not help here**: with 36 traded tokens the work behind the filter is already tiny, and the snapshot adds about 0.3 ms/s. It would matter only for much
+  heavier display queries. Approach 4 (`multi_join`) was not measured.
+* In absolute terms the saving is about 20 ms of work a second (about 2% of a core), against a live cycle of about 49 ms at the median: worth having, not urgent.
+* Only the cost was compared, not the rows each variant produced; B gives the same answers by construction (the joins only ever used traded tokens' prices).
+
+**Built: approach 1 + 2.** `tables.traded_feed(trades, feed)` is the feed narrowed to the traded tokens by one live `where_in` (a newly traded token joins the
+set by itself); the Monitor builds it once and passes it to `strategy_totals`. A UI should pass the same narrowed table to `net_positions` and anything else
+that prices positions, instead of the whole feed.
+
+**Lesson from running the test on a live session.** Dropping the Python references to a test table does NOT stop it: Deephaven keeps an abandoned ticking
+table updating until the JVM collects it. The 18 test joins were still running (about 24 ms/s) at 13:02:32 IST, after the test, and were expected to go when
+the crashed test client's session expired or at a later JVM collection (not confirmed). While they ran, the update-graph cycle went from p50 46.5 / p99 82 ms
+to p50 49.5 / p99 151 ms, with one 599 ms cycle. A forced `System.gc()` was not used: this JVM runs G1 with `MaxGCPauseMillis=100` and no
+`ExplicitGCInvokesConcurrent`, so it would be a full stop-the-world collection on a live trading session. **Next time: build test tables inside a Deephaven
+liveness scope and release the scope at the end, run after the close, and check the performance log afterwards that the test's nodes have stopped.**
+
+## The Hub: one listener per shared table — the price path is built, the order tables are planned
+
+**Status (2026-12-14): the price path is built (`algo/strategy/hub.py`); the order-table path below is still the plan.** Not yet run on a box.
+
+**Built: the price path.** Every live strategy used to build its own token `input_table`, its own `fo_market_data.where_in(keys).where("ltp > 0").view(...)`
+(a filter node over the whole feed: 0.52 ms/s each on 130), its own listener and its own key-editing thread. Now one `Hub` per feed owns all of that:
+
+* one `input_table` holding the union of every strategy's tokens (counted: a token stays while anybody follows it), one filtered view with the union of
+  the columns asked for (`token`, `ltp`, and `b0p` / `a0p` for the US), one listener, and one worker thread (`hub-tick-keys`) for the key edits;
+* a strategy calls `sub = self.follow_ticks(on_tick, columns, feed, FEED_TABLE)` and `sub.track(token, on)`; its `on_tick(update, is_replay)` is
+  unchanged, because the hub hands it an object with the same `added(cols)` / `modified(cols)` holding only its own tokens;
+* callbacks still run on the update thread, one after the other, exactly as each strategy's own listener did: moving them to worker threads (the design
+  below) changes the strategies' timing and is left until it can be tried on a box. One strategy's exception is printed and does not reach the others;
+* a strategy that starts following a token somebody already follows gets the cached last tick with the next update (no new row would come otherwise);
+* `hub.price(token)` is the latest `Tick(ltp, bid, ask, ts, seq)` from any thread; `algo_hub()` prints the decode and per-strategy callback timings
+  (p50 / p95 / p99 / max), the benchmarking hooks this service ships with.
+
+All 11 live strategy classes (11, 13, 19, 21, 22, 23, 08, 14, 20, 24, 27) follow their ticks through it; 25 and 26 (order-test tools) keep their own.
+Expected saving on 130 from the measurement above: about 0.5 ms/s per strategy beyond the first, plus a thread and an input table each; small, as
+the measured update-graph headroom already showed. The cost case for the order-table path below still waits for profiling.
+
+**The plan, as designed:** the rest of this section. Where it says "not built", read: not built for the order tables. Items marked **[verify on a box]** have not been checked: this PC has no Java, so no
 Deephaven behaviour can be tested here.
 
 **The problem.** Every strategy reads the same Kafka-fed tables. Each strategy opens its own listeners (about four listener sites per script, plus a tick worker thread and an `orders_trade`
 retry timer), so the same `orders_trade` chunk is decoded once per strategy, and each US script carries its own copy of the fill accounting (`lots_filled`, `learn_unit`, duplicate-fill
-handling). It is not polling (Deephaven pushes updates), but all of that Python runs on the one update thread (section 8), and that thread is already over budget: candle batches take a
-median of 0.4 to 0.9 s against the 250 ms `SLOW_BATCH_MS` limit in `algo/data/candles.py`. Anything added to that thread must cost almost nothing. The duplication has not been profiled
-yet; the above comes from reading the code and from the candle timings.
+handling). It is not polling (Deephaven pushes updates), but all of that Python runs on the one update thread (section 8). On 2026-10-19, with every instrument in the candles, candle batches took a
+median of 0.4 to 0.9 s against the 250 ms `SLOW_BATCH_MS` limit in `algo/data/candles.py`; **but the baseline read from 130 on 2026-12-14 (Benchmarking section) shows the update graph at a
+median of 49 ms per cycle, with 6 cycles over 250 ms in 12,767, so today the thread has headroom and the duplication is not shown to be a bottleneck.** The duplication has not been profiled
+yet; the case for the hub is the duplicated fill code and the per-strategy listener count, and the cost case stands only if profiling shows it. Anything added to that thread must still cost almost nothing.
 
-**Scope decision.** The hub owns `orders_trade`, `orders_ack` and `orders_error` (and `strategy_events` if useful). **Candles keep their existing direct listener on `fo_market_data`**: the
-250 ms-budgeted candle path does not go behind a new component. **`fo_market_data` stays out of the hub** until profiling shows duplicate listening on it is a real bottleneck; the
-strategies' tick listeners already read a `where_in`-filtered view of it, so the duplication there is small. A shared price cache is an optional later step (below).
+**Scope decision.** **Candles keep their existing direct listener on `fo_market_data`**: the 250 ms-budgeted candle path does not go behind a new component. The strategies' tick listening on `fo_market_data` was first meant to stay out of the hub until profiling showed it mattered; on the owner's request (2026-12-14) it was moved in anyway (the price path, built, above), since it removes a filter, a listener, an input table and a thread per strategy at little risk. The order tables `orders_trade`, `orders_ack` and `orders_error` (and `strategy_events` if useful) are the hub's next, still planned, part.
 
 **Step 0: measure before building** (the baseline pass in the Benchmarking section above). Time the listener's decode on the update thread separately from the callbacks on the worker threads,
 first on today's per-strategy listeners, to know what the duplication really costs. The hub's listener must then stay near zero cost: extract the chunk's columns as NumPy arrays or
@@ -521,10 +601,7 @@ depends on the market, because the two markets close differently:
   its listener automatically if it is dropped; like `watch()` it follows a table that is restarted.
 * A strategy's `stop()` drops its subscriptions, removes its keys from the filter table and discards its queue only after the close-out is finished, so a stopped strategy costs nothing.
 
-**Optional later: a price cache.** Only if profiling shows duplicate listening on `fo_market_data` is a real bottleneck. Prices may be conflated (only the newest matters): the hub would
-swap one immutable `Tick(ltp, bid, ask, ts, seq)` reference per token (atomic under the GIL, no lock; a seqlock is for in-place writes or separate processes, neither applies here), built
-lazily only for subscribed tokens from the chunk's arrays, with `seq` and `ts` letting a strategy ask "changed?" and "how old?". A strategy subscribing to a quiet token would take one snapshot
-on a worker thread so it is not left without a price until the next tick. This path never touches the candle listener.
+**The price cache: built with the price path** (`hub.price(token)`, an immutable `Tick` swapped per token, `seq` and `ts` for "changed?" and "how old?"). Push is not conflated yet: every update's rows go to the strategies that follow them, on the update thread, as before. A strategy that starts following a token another one already follows gets the cached tick with the next update. The candle listener is not touched.
 
 **Order of work.**
 

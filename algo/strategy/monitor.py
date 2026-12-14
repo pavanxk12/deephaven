@@ -37,7 +37,9 @@ class Monitor(Plugin):
         smap = q.strategy_map(app.table("portfolio_registry"), self.pf_per_user)       # PF -> strategy, live from the registry
         trades = q.tag(q.dedup_fills(app.table(self.trades)), "PF", smap)             # a fill the engine published twice counts once
         path = f"{app.paths.state}/limits.json"
-        self._limits(smap, trades, app.table(app.market.feed), limits_of(app.shared, path), guard_of(app, path))
+        feed = q.traded_feed(trades, app.table(app.market.feed))                    # the feed narrowed to the traded tokens, once
+        self._keep += (feed,)
+        self._limits(smap, trades, feed, limits_of(app.shared, path), guard_of(app, path))
         self._states(smap)
         self.log.info("publishing strategy_limits, strategy_limits_log, portfolio_states_log, pf_by_token; the limit guard is fed")
 

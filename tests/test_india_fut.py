@@ -334,12 +334,12 @@ def test_the_tick_exit_edits_the_token_table_from_a_worker_thread_and_a_tick_clo
     ns, app, svc, wire, saved, rel, before = start(
         RSI, "11_india_fut_rsi_crossorder.py", tmp_path, monkeypatch, unders=["S00", "S01", "S02"], extra_ns={"fo_market_data": Feed()},
         **{"N_BASKETS = 4": "N_BASKETS = 1", "RSI_LIVE = False": "RSI_LIVE = True", "UNSUB_AFTER_S = 60": "UNSUB_AFTER_S = 30"})
-    on_tick = next(h.fn for h in reversed(fake_dh) if getattr(h.fn, "__name__", "") == "on_tick" and not h.stopped)
+    on_tick = next(h.fn for h in reversed(fake_dh) if getattr(h.fn, "__name__", "") == "_on_update" and not h.stopped)   # the shared tick Hub's listener
     on_candle = candle_feed(fake_dh).fn
     entry = last - 0.25
     on_candle(Update(added={"token": [100], "Close": [entry], "Minute": [DAY0]}), False)              # the entry, made inside the candle listener
     assert wait_for(lambda: len(wire.sent) == 1) and wire.sent[0][1] == "subscribe"
-    assert wait_for(lambda: edits == [("add", "meanrevert-tick-keys")])                            # the token was added by the worker thread, not by the listener
+    assert wait_for(lambda: edits == [("add", "hub-tick-keys")])                            # the token was added by the worker thread, not by the listener
     div = app.master.divisor_of.get(100) or app.market.price_div
     for _ in range(60):                                                                              # +3% on the tick feed: the target (1.5%). Ticks before the reply opens the position are ignored.
         on_tick(Update(added={"token": [100], "ltp": [int(entry * div * 1.03)]}), False)
@@ -347,7 +347,7 @@ def test_the_tick_exit_edits_the_token_table_from_a_worker_thread_and_a_tick_clo
             break
         time.sleep(0.1)
     assert wait_for(lambda: [lab for _, lab, _ in wire.sent] == ["subscribe", "squareup"])
-    assert wait_for(lambda: ("delete", "meanrevert-tick-keys") in edits)                           # and the token left the table once the exit was confirmed
+    assert wait_for(lambda: ("delete", "hub-tick-keys") in edits)                           # and the token left the table once the exit was confirmed
     svc.on_stop()
 
 

@@ -50,6 +50,14 @@ def expense_formula(rates) -> str:
     return out
 
 
+def traded_feed(trades, feed):
+    """The feed narrowed to the tokens that appear in the trades: ONE dynamic where_in node. Pass it as `feed` to net_positions /
+    strategy_totals and share it between them, instead of each joining the whole feed. Measured on 130 (2026-12-14, 37,461 feed tokens,
+    36 traded, about 10,200 feed rows modified a second): six consumers cost 22.4 ms of update work a second against the whole feed and
+    1.05 ms through this one node (tech.md, "Cheaper price joins"). The traded set is live: a newly traded token joins it by itself."""
+    return feed.where_in(trades.where("fill_quantity > 0").view("token").select_distinct(), "token")
+
+
 def net_positions(trades, feed, symbols, price_div: float, expense=None, kinds=None, divisors=None):
     """One row per traded token with live LTP from the feed (one row per token, columns token and ltp).
     M2M is the gross result (realised + unrealised). `expense` ({"FUT": (buy, sell) ...} rupees per crore) adds Expense and NetM2M = M2M - Expense.

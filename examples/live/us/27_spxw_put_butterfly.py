@@ -1120,47 +1120,14 @@ class FlyUs(UsStrategy):
             for name in touched:
                 manage_exit(name)
 
-        tick_jobs = queue.Queue()
-
-        def tick_worker():
-            while True:
-                item = tick_jobs.get()
-                if item is None:
-                    return
-                token, on = item
-                if not tick_state:
-                    continue
-                try:
-                    from deephaven import new_table
-                    from deephaven.column import int_col
-                    with exec_ctx:
-                        (tick_state[0].add if on else tick_state[0].delete)(new_table([int_col("token", [token])]))
-                except Exception as e:
-                    print(f"{STRATEGY}: token {token} could not be {'added' if on else 'removed'} ({e})")
-
         def tick_track(token, on):
+            """Follow / stop following a token' ticks through the shared Hub."""
             if tick_state:
-                tick_jobs.put((int(token), bool(on)))
+                tick_state[0].track(token, on)
 
         def tick_start():
-            feed = globals().get(FEED_TABLE)
-            if feed is None:
-                raise RuntimeError(f"no table {FEED_TABLE!r} in this session: start the feed before pasting this script")
-            from deephaven import dtypes, input_table
-            from deephaven.table_listener import listen
-            keys = input_table(col_defs={"token": dtypes.int32}, key_cols="token")
-            ticks = feed.where_in(keys, "token").where("ltp > 0").view(["token", "ltp", "b0p", "a0p"])
-            old = current().shared.setdefault("tick_handles", {}).pop(STRATEGY, None)
-            if old is not None:
-                old.stop()
-            handle = listen(ticks, on_tick)
-            current().shared["tick_handles"][STRATEGY] = handle
-            old_jobs = current().shared.setdefault("tick_workers", {}).pop(STRATEGY, None)
-            if old_jobs is not None:
-                old_jobs.put(None)
-            current().shared["tick_workers"][STRATEGY] = tick_jobs
-            tick_state[:] = [keys, handle]
-            threading.Thread(target=tick_worker, name=f"{STRATEGY}-tick-keys", daemon=True).start()
+            sub = self.follow_ticks(on_tick, ["token", "ltp", "b0p", "a0p"], globals().get(FEED_TABLE), FEED_TABLE)    # the shared Hub: one filter and one listener for every strategy
+            tick_state[:] = [sub]
             print(f"{STRATEGY}: spread gate (SPREAD_MAX {SPREAD_MAX}) / chase ({CHASE_TRIES} tries every {CHASE_EVERY_S}s) / stop-trail "
                   f"live on {FEED_TABLE}")
 
@@ -1337,8 +1304,7 @@ class FlyUs(UsStrategy):
             if trade_listener[0] is not None:
                 trade_listener[0].stop()
             if tick_state:
-                tick_state[1].stop()
-                tick_jobs.put(None)
+                tick_state[0].stop()
 
         self.counts = counts
         self.adopt_timers(timers)
