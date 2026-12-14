@@ -153,6 +153,13 @@ class DipPut(IndiaSelfClosing):
             raise ValueError("a TARGET_PCT or STOP_PCT needs TICK_EXITS True: the PE legs have no candles, so ticks are the only price source "
                              "an open position's %-of-credit exit can be checked on")
         for name, cfg in UNDERLYINGS.items():
+            if cfg.get("DTE_LEGS") is not None:                        # per DTE: (n-th put BELOW the Synthetic to SELL, n-th to BUY)
+                legs = cfg["DTE_LEGS"]
+                if not (cfg.get("QTY", 0) >= 1 and isinstance(legs, dict) and legs and all(
+                        isinstance(d, int) and len(v) == 2 and 1 <= int(v[0]) < int(v[1]) for d, v in legs.items())):
+                    raise ValueError(f"{name!r}: QTY must be at least 1 lot, and DTE_LEGS must be {{dte: (sell_n, buy_n)}} with 1 <= sell_n < buy_n "
+                                     f"-- the n-th put strictly BELOW the Synthetic; the SHORT is the nearer (higher) one, so it is a CREDIT spread")
+                continue
             if not (cfg.get("QTY", 0) >= 1 and cfg.get("SHORT_OFF") is not None and cfg.get("LONG_OFF") is not None
                     and cfg["SHORT_OFF"] > cfg["LONG_OFF"]):
                 raise ValueError(f"{name!r}: QTY must be at least 1 lot, and SHORT_OFF must be ABOVE LONG_OFF -- the SHORT PE is the HIGHER "
@@ -199,9 +206,19 @@ class DipPut(IndiaSelfClosing):
             price = state[name].get("last_synth")                      # the SYNTHETIC of the bar that fired, not a candle close
             if not price:
                 return None
-            atm = int(np.argmin(np.abs(table["strike"].to_numpy(dtype=float) - float(price))))
             cfg = UNDERLYINGS[name]
-            ish, il = atm + int(cfg["SHORT_OFF"]), atm + int(cfg["LONG_OFF"])
+            if cfg.get("DTE_LEGS") is not None:
+                legs = cfg["DTE_LEGS"].get(dte_of(name))                   # DTE 0: (1, 3); 1-5: (2, 4) ...  a DTE not listed: no trade
+                if legs is None:
+                    return None
+                below = [i for i, k in enumerate(table["strike"].to_numpy(dtype=float)) if k < float(price)][::-1]  # STRICTLY below, nearest first
+                n_sell, n_buy = int(legs[0]), int(legs[1])
+                if len(below) < n_buy:
+                    return None
+                ish, il = below[n_sell - 1], below[n_buy - 1]
+            else:
+                atm = int(np.argmin(np.abs(table["strike"].to_numpy(dtype=float) - float(price))))
+                ish, il = atm + int(cfg["SHORT_OFF"]), atm + int(cfg["LONG_OFF"])
             if not (0 <= il < len(table) and 0 <= ish < len(table)):
                 return None
             return {
@@ -247,8 +264,12 @@ class DipPut(IndiaSelfClosing):
                         vt_hist=deque(maxlen=max(1, VT_RUN)), position=None)
             state[name] = info
             cfg = UNDERLYINGS[name]
-            print(f"{name}: ready, nearest option expiry {info['key'][1]}, {info['qty']} lot(s); SELL PE ATM{cfg['SHORT_OFF']:+d} / "
-                  f"BUY PE ATM{cfg['LONG_OFF']:+d}, picked fresh at each entry and at each roll")
+            legs_txt = (", ".join(f"DTE {d}: SELL {v[0]}{'st' if v[0] == 1 else 'nd' if v[0] == 2 else 'rd' if v[0] == 3 else 'th'} / BUY "
+                                  f"{v[1]}{'st' if v[1] == 1 else 'nd' if v[1] == 2 else 'rd' if v[1] == 3 else 'th'} PE below the Synthetic"
+                                  for d, v in sorted(cfg["DTE_LEGS"].items()))
+                        if cfg.get("DTE_LEGS") is not None else f"SELL PE ATM{cfg['SHORT_OFF']:+d} / BUY PE ATM{cfg['LONG_OFF']:+d}")
+            print(f"{name}: ready, nearest option expiry {info['key'][1]}, {info['qty']} lot(s); {legs_txt}, picked fresh at each entry "
+                  f"and at each roll")
         if not state:
             raise ValueError("no underlying could be set up (see the messages above): nothing to trade")
 
@@ -274,6 +295,8 @@ class DipPut(IndiaSelfClosing):
         leg_tokens = {}                                                 # leg token -> underlying name: only the legs of a CURRENTLY open position
         next_slot = {}                                                  # leg token -> its next free portfolio slot
         last_px = {}                                                    # leg token -> its latest known price (fo_market_data only)
+        chain_tokens = set()                                            # every PE of the nearest expiry: followed on every tick from the start,
+        chain_px = {}                                                   # so the entry reads its legs' prices here (token -> rupees), never by snapshot
         last_fail = {}                                                  # underlying name -> when its last entry attempt failed (FAIL_COOLDOWN_S)
         counts = {}
 
@@ -466,23 +489,11 @@ class DipPut(IndiaSelfClosing):
             return app.master.divisor_of.get(int(token)) or app.market.price_div
 
         def feed_price(token):
-            """A leg's current price straight from the live feed (fo_market_data), in rupees: a one-off snapshot, used only at the entry.
-            Never call it from inside a table listener (Deephaven refuses the snapshot there and drops the listener); None = no price."""
-            feed = current().tables.get(FEED_TABLE) or globals().get(FEED_TABLE)
-            if feed is None:
-                return None
-            try:
-                from deephaven.pandas import to_pandas
-                with exec_ctx:
-                    df = to_pandas(feed.where(f"token == {int(token)}").view(["ltp"]))
-            except Exception as e:
-                print(f"{STRATEGY}: the feed price of token {token} could not be read ({e!r}); treated as 'no price yet'")
-                return None
-            if df.empty:
-                return None
-            ltp = float(df["ltp"].iloc[-1])
-            div = divisor_of(token)
-            return ltp / div if ltp > 0 and div else None
+            """A leg's latest price in rupees, from the tick listener's cache: chain_px (every PE of the nearest expiry) or last_px (an open
+            leg). NO snapshot: the entry and the roll run inside the straddle_series listener, where Deephaven refuses a snapshot of
+            fo_market_data whenever the feed ticked in the same cycle ("Previous values requested ... from update-processing thread").
+            None = that strike has not ticked yet today."""
+            return chain_px.get(int(token)) or last_px.get(int(token))
 
         def rupees(pos, pct):
             """`pct` % of the position's basis (the credit per unit), in rupees over the whole position."""
@@ -504,7 +515,8 @@ class DipPut(IndiaSelfClosing):
                     "TOKEN2": int(pos["short_token"]), "SIDE2": 2, "QTY2": 1,    # the hedge: SELL, only for what the long has filled
                     "QTY": int(pos["qty"]),                                      # sets of (1, 1) = lots per leg
                     "PRICE_DIV": int(divisor_of(pos["long_token"]) or 100),
-                    "M2M_LIMIT": int(pos["limit"]), "M2M_TARGET": int(pos["target"])}
+                    "M2M_LIMIT": int(pos["limit"]), "M2M_TARGET": int(pos["target"]),
+                    **{f"TOKEN{n}": 0 for n in range(3, 7)}}                      # legs 3-6 unused: token 0 = not subscribed
 
         def send_limits(name, pos, why):
             """Pause -> apply (M2M_LIMIT, M2M_TARGET) -> UnPause, back to back on the position's own portfolio lane."""
@@ -555,7 +567,7 @@ class DipPut(IndiaSelfClosing):
             for tok in (pos["long_token"], pos["short_token"]):
                 leg_tokens.pop(tok, None)
                 last_px.pop(tok, None)
-            tick_track((pos["long_token"], pos["short_token"]), False)
+            tick_track([t for t in (pos["long_token"], pos["short_token"]) if t not in chain_tokens], False)   # a chain strike stays followed
 
         def new_position(name, legs, entry_long, entry_short, lot, pf, extra):
             s = state[name]
@@ -721,6 +733,10 @@ class DipPut(IndiaSelfClosing):
                     continue
                 for tok, ltp in zip(ch["token"], ch["ltp"]):
                     tok = int(tok)
+                    if tok in chain_tokens and ltp > 0:
+                        div = divisor_of(tok)
+                        if div:
+                            chain_px[tok] = float(ltp) / float(div)
                     name = leg_tokens.get(tok)
                     if name is None or ltp <= 0:
                         continue
@@ -794,7 +810,8 @@ class DipPut(IndiaSelfClosing):
                 return False
             legs = pick_legs(name)
             if legs is None:
-                print(f"{name}: could not pick the PE strikes right now (no Synthetic, or not enough strikes either side of the money), no trade")
+                print(f"{name}: could not pick the PE strikes right now (no Synthetic, no DTE_LEGS entry for today's DTE, or not "
+                      f"enough strikes), no trade")
                 return False
             long_token, short_token = legs["long_token"], legs["short_token"]
             if next_slot.get(long_token, 0) >= 100:
@@ -912,6 +929,17 @@ class DipPut(IndiaSelfClosing):
             print(f"{STRATEGY}: the straddle_series backfill failed ({e}); today's open/range tracking starts from the first live point instead")
 
         tick_start()
+        for name in state:                                             # the entry's price source: every PE of the nearest expiry, on every tick
+            try:
+                with exec_ctx:
+                    chain = strikes(name, expiry=0, type="PE", show=False)
+                toks = [] if chain is None else [int(t) for t in chain["token"]]
+            except Exception as e:
+                toks = []
+                print(f"{name}: the PE chain could not be listed ({e}); no entry can be priced")
+            chain_tokens.update(toks)
+            tick_track(toks, True)
+            print(f"{name}: following {len(toks)} PE strikes of the nearest expiry on every tick (the entry's leg prices)")
         straddle_listener = watch("straddle_series", on_straddle, owner=STRATEGY)
 
         start_trade_listener()                                         # real fill tracking for status(), retried in the background if orders_trade is late
