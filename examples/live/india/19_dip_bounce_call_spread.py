@@ -660,7 +660,7 @@ class DipBounce(IndiaSelfClosing):
                 return None
             try:
                 from deephaven.table_listener import listen
-                trade_listener[0] = listen(table, on_trade, do_replay=False)
+                trade_listener[0] = self.follow_events("orders_trade", on_trade, ["PF", "token", "buy_sell", "fill_quantity", "fill_price"], table)    # the shared order-table hub
                 print(f"{STRATEGY}: following orders_trade -- the position is tracked from the engine's own fills")
             except Exception as e:
                 print(f"{STRATEGY}: could not follow orders_trade ({e})")

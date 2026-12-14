@@ -227,6 +227,14 @@ class Strategy:
         """A set of threading.Timer the script keeps itself: the stop cancels them too."""
         self._timer_sets.append(timers)
 
+    def follow_events(self, table_name: str, fn: Callable, columns, table=None):
+        """Follow an order table (orders_trade, orders_ack, orders_error) through the shared EventHub, never with a listener of this strategy's
+        own: fn(update, is_replay) gets every row, as its own listener did. Stopped with the strategy."""
+        from algo.strategy.hub import events_of
+        sub = events_of(current(), table_name, table).subscribe(self.strategy, fn, columns)
+        self.on_teardown(sub.stop)
+        return sub
+
     def follow_ticks(self, fn: Callable, columns, feed=None, feed_name: "str | None" = None):
         """Follow the price feed through the shared Hub, never with a listener of this strategy's own: fn(update, is_replay) gets only the
         tokens this strategy tracks (`sub.track(token)`), with the added() / modified() a Deephaven update has. Stopped with the strategy."""
@@ -737,20 +745,30 @@ def algo_params(name: str, **changes) -> "dict | Strategy | None":
 
 
 def algo_hub(feed_name: str = "fo_market_data") -> "dict | None":
-    """The shared tick Hub: who follows how many tokens, and the timings (p50 / p95 / p99 / max ms) of its decode and of every strategy's callback."""
-    hub = current().shared.get("hubs", {}).get(feed_name)
-    if hub is None:
-        print(f"no tick hub on {feed_name}: no strategy follows its ticks yet")
+    """The shared hubs: the price feed (who follows how many tokens) and the order tables (who follows them), with the timings
+    (p50 / p95 / p99 / max ms) of each one's decode and of every strategy's callback."""
+    shared = current().shared
+    hub, events = shared.get("hubs", {}).get(feed_name), shared.get("event_hubs", {})
+    if hub is None and not events:
+        print("no hub yet: no strategy follows the feed or an order table")
         return None
-    st = hub.stats()
 
     def t(x):
         return "-" if not x.get("n") else f"p50 {x['p50_ms']:.3f}  p95 {x['p95_ms']:.3f}  p99 {x['p99_ms']:.3f}  max {x['max_ms']:.3f} ms  (n {x['n']})"
-    print(f"hub on {st['feed']}: {st['tokens_followed']} token(s) followed, {st['updates']} update(s), {st['rows']} row(s); columns {st['columns']}")
-    print(f"   decode    {t(st['decode'])}")
-    for name, sub in st["subscribers"].items():
-        print(f"   {name:14} {sub['tokens']:4d} token(s)  errors {sub['errors']}  callback {t(sub['callback'])}")
-    return st
+    out = {}
+    if hub is not None:
+        st = out[feed_name] = hub.stats()
+        print(f"{st['feed']}: {st['tokens_followed']} token(s) followed, {st['updates']} update(s), {st['rows']} row(s); columns {st['columns']}")
+        print(f"   decode    {t(st['decode'])}")
+        for name, sub in st["subscribers"].items():
+            print(f"   {name:14} {sub['tokens']:4d} token(s)  errors {sub['errors']}  callback {t(sub['callback'])}")
+    for name, eh in events.items():
+        st = out[name] = eh.stats()
+        print(f"{name}: {st['updates']} update(s), {st['rows']} row(s); columns {st['columns']}")
+        print(f"   decode    {t(st['decode'])}")
+        for sname, sub in st["subscribers"].items():
+            print(f"   {sname:14} errors {sub['errors']}  callback {t(sub['callback'])}")
+    return out
 
 
 def algo_get(name: str) -> "Strategy | None":

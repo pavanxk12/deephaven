@@ -42,3 +42,22 @@ def divisor_table(master):
     from deephaven.pandas import to_table
     d = divisors_of_tokens(master)
     return to_table(pd.DataFrame({"token": pd.Series(list(d), dtype="int64"), "Divisor": pd.Series(list(d.values()), dtype="float64")}))
+
+
+def lots_of_tokens(master) -> dict:
+    """token -> lot size, from the master's options and futures (the contract file's LotSize). Tokens with no usable lot size are left out."""
+    out: dict = {}
+    for frame, col in ((master.opt, "Token"), (master.futs, "fut_token")):
+        if frame is not None and col in frame.columns and "lot" in frame.columns:
+            for tok, lot in zip(frame[col], frame["lot"]):
+                if tok == tok and lot == lot and lot >= 1:
+                    out[int(tok)] = float(lot)
+    return out
+
+
+def lot_table(master):
+    """Static table (token, Lot). On a market whose fills come back in LOTS (the US), money is lots x Lot x price, so the position and
+    limit queries multiply by it; a token it does not hold (an equity, lot 1) counts as 1."""
+    from deephaven.pandas import to_table
+    lots = lots_of_tokens(master)
+    return to_table(pd.DataFrame({"token": pd.Series(list(lots), dtype="int64"), "Lot": pd.Series(list(lots.values()), dtype="float64")}))

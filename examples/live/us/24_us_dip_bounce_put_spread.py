@@ -1377,7 +1377,7 @@ class DipPutUs(UsStrategy):
             old = current().shared.setdefault("trade_handles", {}).pop(STRATEGY, None)
             if old is not None:
                 old.stop()
-            handle = listen(table, on_trade, do_replay=False)
+            handle = self.follow_events("orders_trade", on_trade, ["PF", "buy_sell", "fill_quantity", "fill_price", "original_volume"], table)    # the shared order-table hub
             current().shared["trade_handles"][STRATEGY] = handle
             print(f"{STRATEGY}: following orders_trade -- every exit is sized from its confirmed fills")
             return handle

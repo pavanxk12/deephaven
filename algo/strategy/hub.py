@@ -1,4 +1,4 @@
-"""The Hub: ONE shared listener on the price feed for every strategy (the price path of the Hub in tech.md).
+"""The Hub: ONE shared listener per table for every strategy -- the price feed (Hub, below) and the order tables (EventHub).
 
 Before, every strategy built its own input table of tokens, its own `feed.where_in(keys).where("ltp > 0").view(...)` over the whole feed,
 its own listener and its own key-editing thread. Now one Hub per feed owns all of that:
@@ -264,6 +264,121 @@ class Hub:
             self._handle = None
         if self._jobs is not None:
             self._jobs.put(None)
+
+
+# ---- the order tables ---------------------------------------------------------------------------------------------------------------
+ORDER_TABLES = ("orders_trade", "orders_ack", "orders_error")
+
+
+class EventSubscription:
+    """One strategy's interest in an order table: every row, with the columns it asked for."""
+
+    def __init__(self, hub: "EventHub", name: str, fn: Callable, columns: tuple):
+        self.hub, self.name, self.fn, self.columns = hub, name, fn, columns
+        self.calls = deque(maxlen=SAMPLES)
+        self.errors = 0
+        self.stopped = False
+
+    def stop(self) -> None:
+        if not self.stopped:
+            self.stopped = True
+            self.hub._unsubscribe(self)
+
+
+class EventHub:
+    """ONE listener on an order table (orders_trade, orders_ack, orders_error) for every strategy, made on the first subscribe.
+
+    Each update is decoded once, with the union of the columns the subscribers asked for, and every subscriber gets ALL its rows
+    through the same added(cols) / modified(cols) a Deephaven update has -- exactly what its own listener used to see, so a strategy
+    still filters its own portfolios and nets its own fills. Nothing is dropped or merged. Callbacks run on the listener thread, as
+    before; one strategy's exception (or a column it asked for that the table does not have) is printed and does not reach the others.
+    Like the strategies' own listeners it starts with the next update (no replay of the rows already there)."""
+
+    def __init__(self, table_name: str, table):
+        self.table_name, self.table = table_name, table
+        self.columns: tuple = ()
+        self._subs: dict[str, EventSubscription] = {}
+        self._lock = threading.Lock()
+        self._handle = None
+        self.decode = deque(maxlen=SAMPLES)
+        self.updates = 0
+        self.rows = 0
+
+    def subscribe(self, name: str, fn: Callable, columns: Iterable[str]) -> EventSubscription:
+        """Follow the table for strategy `name`: fn(update, is_replay) gets every row. Subscribing again under the same name (a re-pasted
+        script) replaces the old subscription."""
+        if self.table is None:
+            raise RuntimeError(f"no table {self.table_name!r} in this session")
+        columns = tuple(dict.fromkeys(columns))
+        old = self._subs.get(name)
+        if old is not None:
+            old.stop()
+        sub = EventSubscription(self, name, fn, columns)
+        with self._lock:
+            self._subs[name] = sub
+            self.columns = tuple(dict.fromkeys(self.columns + columns))
+        if self._handle is None:
+            from deephaven.table_listener import listen
+            self._handle = listen(self.table, self._on_update, do_replay=False)
+        return sub
+
+    def _unsubscribe(self, sub: EventSubscription) -> None:
+        with self._lock:
+            if self._subs.get(sub.name) is sub:
+                self._subs.pop(sub.name, None)
+
+    def _on_update(self, update, is_replay) -> None:
+        t0 = time.perf_counter_ns()
+        subs = [s for s in list(self._subs.values()) if not s.stopped]
+        chunks = {}
+        for kind in ("added", "modified"):
+            try:
+                chunks[kind] = getattr(update, kind)(list(self.columns))
+            except Exception:
+                chunks[kind] = _PER_SUBSCRIBER                    # a column somebody asked for is missing: each takes its own below
+        n = sum(len(next(iter(c.values()), ())) for c in chunks.values() if isinstance(c, dict))
+        self.rows += n
+        self.updates += 1
+        self.decode.append(time.perf_counter_ns() - t0)
+        for sub in subs:
+            t1 = time.perf_counter_ns()
+            try:
+                parts = []
+                for kind in ("added", "modified"):
+                    ch = chunks[kind]
+                    parts.append(getattr(update, kind)(list(sub.columns)) if ch is _PER_SUBSCRIBER else ch)
+                sub.fn(_Rows(parts[0], parts[1]), False)
+            except Exception as e:
+                sub.errors += 1
+                print(f"hub: {sub.name}'s {self.table_name} callback failed ({e!r}); the other subscribers are not affected")
+            sub.calls.append(time.perf_counter_ns() - t1)
+
+    def stats(self) -> dict:
+        return {"table": self.table_name, "columns": list(self.columns), "updates": self.updates, "rows": self.rows,
+                "decode": _timing(self.decode),
+                "subscribers": {name: {"errors": s.errors, "callback": _timing(s.calls)} for name, s in self._subs.items()}}
+
+    def stop(self) -> None:
+        if self._handle is not None:
+            self._handle.stop()
+            self._handle = None
+
+
+_PER_SUBSCRIBER = object()
+
+
+def events_of(app, table_name: str, table=None) -> EventHub:
+    """The one EventHub of an order table in this session, made on first use. `table` is the table when the caller already holds it
+    (orders_trade is a bare session global that the app may not list); otherwise it is looked up in the app."""
+    hubs = app.shared.setdefault("event_hubs", {})
+    hub = hubs.get(table_name)
+    if table is None:
+        table = app.tables.get(table_name, app.ns.get(table_name))
+    if hub is None:
+        hub = hubs[table_name] = EventHub(table_name, table)
+    elif hub.table is None and table is not None:
+        hub.table = table
+    return hub
 
 
 def hub_of(app, feed_name: str, feed=None) -> Hub:

@@ -60,8 +60,9 @@ class Monitor(Plugin):
             record(name)
         self._undo.append(limits.on_change(record))
         log_tbl = writer.table
+        lots = q.lot_table(app.master) if mk.code == "US" else None       # US fills come back in LOTS: money is lots x lot size x price
         totals = q.strategy_totals(trades, feed, mk.price_div, q.divisor_table(app.master), mk.expense_per_crore,
-                                   q.kind_table(app.master))           # the M2M limit is checked on the NET M2M
+                                   q.kind_table(app.master), lots)     # the M2M limit is checked on the NET M2M
         strategies = merge([smap.view("Strategy"), log_tbl.view("Strategy")]).select_distinct("Strategy")
         app.publish("strategy_limits_log", log_tbl)
         app.publish("strategy_limits", q.limits_view(strategies, log_tbl.last_by("Strategy"), totals))

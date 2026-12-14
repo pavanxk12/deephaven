@@ -575,7 +575,7 @@ class Directional(IndiaStrategy):
                 return None
             try:
                 from deephaven.table_listener import listen
-                trade_listener[0] = listen(table, on_trade, do_replay=False)
+                trade_listener[0] = self.follow_events("orders_trade", on_trade, ["PF", "buy_sell", "fill_quantity"], table)    # the shared order-table hub
                 print(f"{STRATEGY}: following orders_trade -- status() shows the real filled quantity")
             except Exception as e:
                 print(f"{STRATEGY}: could not follow orders_trade ({e}); status() shows the ORDERED quantity")

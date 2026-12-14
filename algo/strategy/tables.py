@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 
-from algo.data.symbols import divisor_table, kind_table, symbol_table  # noqa: F401,E402  (token -> Symbol, token -> Kind and token -> Divisor lookup tables)
+from algo.data.symbols import divisor_table, kind_table, lot_table, symbol_table  # noqa: F401,E402  (token -> Symbol / Kind / Divisor / Lot lookup tables)
 
 
 def strategy_map(registry, per_user: int):
@@ -58,21 +58,22 @@ def traded_feed(trades, feed):
     return feed.where_in(trades.where("fill_quantity > 0").view("token").select_distinct(), "token")
 
 
-def net_positions(trades, feed, symbols, price_div: float, expense=None, kinds=None, divisors=None):
+def net_positions(trades, feed, symbols, price_div: float, expense=None, kinds=None, divisors=None, lots=None):
     """One row per traded token with live LTP from the feed (one row per token, columns token and ltp).
     M2M is the gross result (realised + unrealised). `expense` ({"FUT": (buy, sell) ...} rupees per crore) adds Expense and NetM2M = M2M - Expense.
     `kinds` is the contract master's table (token, Kind = OPT / FUT / EQ): the kind of each row is taken from it. A token the master does not know (or no table at all) falls back to the symbol text.
-    `divisors` is the master's table (token, Divisor): every price is divided by ITS contract's divisor (US stocks 100, US options 10000); a token it does not know uses `price_div`."""
+    `divisors` is the master's table (token, Divisor): every price is divided by ITS contract's divisor (US stocks 100, US options 10000); a token it does not know uses `price_div`.
+    `lots` is the master's table (token, Lot) on a market whose fills come back in LOTS (the US): money is then quantity x lot size x price. Quantities stay as reported."""
     from deephaven import agg
     t = (
-        with_divisor(trades.where("fill_quantity > 0"), divisors, price_div)
+        with_lots(with_divisor(trades.where("fill_quantity > 0"), divisors, price_div), lots)
         .update_view([
             "BuyQty = buy_sell == 1 ? fill_quantity : 0L",
             "SellQty = buy_sell == 2 ? fill_quantity : 0L",
-            "BuyVal = buy_sell == 1 ? fill_quantity * fill_price / Div : 0.0",
-            "SellVal = buy_sell == 2 ? fill_quantity * fill_price / Div : 0.0",
+            "BuyVal = buy_sell == 1 ? fill_quantity * Mult * fill_price / Div : 0.0",
+            "SellVal = buy_sell == 2 ? fill_quantity * Mult * fill_price / Div : 0.0",
         ])
-        .agg_by([agg.sum_(["BuyQty", "SellQty", "BuyVal", "SellVal"]), agg.count_("Fills"), agg.first("Div")], by=["token"])
+        .agg_by([agg.sum_(["BuyQty", "SellQty", "BuyVal", "SellVal"]), agg.count_("Fills"), agg.first("Div"), agg.first("Mult")], by=["token"])
         .update_view("TokenL = (long) token")                       # the tables disagree on int / long; a join needs the same type on both sides
         .natural_join(feed.view(["TokenL = (long) token", "ltp"]), on="TokenL", joins="LtpRaw = ltp")
         .natural_join(symbols, on="TokenL = token", joins="SymbolRaw = Symbol")
@@ -83,11 +84,11 @@ def net_positions(trades, feed, symbols, price_div: float, expense=None, kinds=N
         .update([
             "Symbol = isNull(SymbolRaw) ? String.valueOf(token) : SymbolRaw",
             "Ltp = LtpRaw / Div",
-            "BuyAvg = BuyQty > 0 ? BuyVal / BuyQty : 0.0",
-            "SellAvg = SellQty > 0 ? SellVal / SellQty : 0.0",
+            "BuyAvg = BuyQty > 0 ? BuyVal / (BuyQty * Mult) : 0.0",          # a price per unit, whatever the fill quantity counts
+            "SellAvg = SellQty > 0 ? SellVal / (SellQty * Mult) : 0.0",
             "NetQty = BuyQty - SellQty",
-            "Realised = Math.min(BuyQty, SellQty) * (SellAvg - BuyAvg)",
-            "M2M = isNull(LtpRaw) ? NULL_DOUBLE : SellVal - BuyVal + NetQty * Ltp",
+            "Realised = Math.min(BuyQty, SellQty) * Mult * (SellAvg - BuyAvg)",
+            "M2M = isNull(LtpRaw) ? NULL_DOUBLE : SellVal - BuyVal + NetQty * Mult * Ltp",
             # the kind comes from the contract master; only a token the master does not know is read from the symbol text ("... CE" / "... PE" = option, "... FUT" = future,
             # else equity; the SPACE matters: RELIANCE ends in CE and is a stock)
             "Kind = !isNull(MasterKind) ? MasterKind : (Symbol.endsWith(` CE`) || Symbol.endsWith(` PE`)) ? `OPT` : Symbol.endsWith(` FUT`) ? `FUT` : `EQ`",
@@ -99,27 +100,29 @@ def net_positions(trades, feed, symbols, price_div: float, expense=None, kinds=N
     )
 
 
-def strategy_totals(trades, feed, price_div: float, divisors=None, expense=None, kinds=None):
+def strategy_totals(trades, feed, price_div: float, divisors=None, expense=None, kinds=None, lots=None):
     """One row per strategy: `Turnover` (rupees, buys + sells) and `M2M` of its whole day, live with the trades and the feed. `M2M` is NET of the expense when `expense` rates are given
     (rupees per crore by kind, with `kinds` the master's token -> Kind table), which is the number the M2M limit is checked against; `GrossM2M` and `Expense` are beside it. Without
-    expense rates (the US market) it is the gross figure, and Expense is 0. The same sums as the net positions, taken per (Strategy, token) and then per Strategy."""
+    expense rates (the US market) it is the gross figure, and Expense is 0. The same sums as the net positions, taken per (Strategy, token) and then per Strategy.
+    `lots` (token, Lot) on a market whose fills come back in LOTS (the US): Turnover and M2M are then quantity x lot size x price, which is what the
+    limits must be checked against."""
     from deephaven import agg
     per_token = (
-        with_divisor(trades.where("fill_quantity > 0 && !isNull(Strategy)"), divisors, price_div)
+        with_lots(with_divisor(trades.where("fill_quantity > 0 && !isNull(Strategy)"), divisors, price_div), lots)
         .update_view([
             "BuyQty = buy_sell == 1 ? fill_quantity : 0L",
             "SellQty = buy_sell == 2 ? fill_quantity : 0L",
-            "BuyVal = buy_sell == 1 ? fill_quantity * fill_price / Div : 0.0",
-            "SellVal = buy_sell == 2 ? fill_quantity * fill_price / Div : 0.0",
+            "BuyVal = buy_sell == 1 ? fill_quantity * Mult * fill_price / Div : 0.0",
+            "SellVal = buy_sell == 2 ? fill_quantity * Mult * fill_price / Div : 0.0",
         ])
-        .agg_by([agg.sum_(["BuyQty", "SellQty", "BuyVal", "SellVal"]), agg.first("Div")], by=["Strategy", "token"])
+        .agg_by([agg.sum_(["BuyQty", "SellQty", "BuyVal", "SellVal"]), agg.first("Div"), agg.first("Mult")], by=["Strategy", "token"])
         .update_view("TokenL = (long) token")
         .natural_join(feed.view(["TokenL = (long) token", "ltp"]), on="TokenL", joins="LtpRaw = ltp")
     )
     per_token = per_token.natural_join(kinds, on="TokenL = token", joins="Kind") if (kinds is not None and expense) else per_token.update_view("Kind = (String) null")
     per_token = per_token.update_view([
         "NetQty = BuyQty - SellQty",
-        "GrossM2M = isNull(LtpRaw) ? NULL_DOUBLE : SellVal - BuyVal + NetQty * (LtpRaw / Div)",
+        "GrossM2M = isNull(LtpRaw) ? NULL_DOUBLE : SellVal - BuyVal + NetQty * Mult * (LtpRaw / Div)",
         f"Expense = {expense_formula(expense)}",
         "M2M = isNull(GrossM2M) ? NULL_DOUBLE : GrossM2M - Expense",
     ])
@@ -170,6 +173,16 @@ def with_divisor(t, divisors, price_div: float, token_col: str = "token"):
     t = (t.update_view(f"TokJ = (long) {token_col}")
          .natural_join(divisors, on="TokJ = token", joins="DivRaw = Divisor") if divisors is not None else t.update_view("DivRaw = NULL_DOUBLE"))
     return t.update_view(f"Div = isNull(DivRaw) ? {float(price_div)} : DivRaw")
+
+
+def with_lots(t, lots, token_col: str = "token"):
+    """Add `Mult`: how many units one reported fill quantity is. With `lots` (a market whose fills come back in LOTS: the US) it is the contract's
+    lot size, so money is quantity x Mult x price; without it (India, whose fills are already in exchange quantity) it is 1. A token with no lot
+    size (an equity) counts as 1."""
+    if lots is None:
+        return t.update_view("Mult = 1.0")
+    t = t.update_view(f"TokM = (long) {token_col}").natural_join(lots, on="TokM = token", joins="LotRaw = Lot")
+    return t.update_view("Mult = isNull(LotRaw) || LotRaw < 1 ? 1.0 : LotRaw")
 
 
 def fills_per_order(trades):

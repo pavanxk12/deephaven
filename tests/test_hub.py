@@ -119,3 +119,70 @@ def test_subscribing_again_replaces_the_old_subscription_and_more_columns_rebuil
 def test_one_hub_per_feed_per_session(fake_dh):
     app, feed = app_with_feed()
     assert hub_of(app, "fo_market_data") is hub_of(app, "fo_market_data", feed)
+
+
+# ---- the order tables ----------------------------------------------------------------------------------------------------------------
+from algo.strategy.hub import events_of  # noqa: E402
+
+
+def app_with_trades():
+    trades = FakeTable("orders_trade")
+    return types.SimpleNamespace(shared={}, tables={}, ns={"orders_trade": trades}), trades
+
+
+def test_every_strategy_gets_every_order_row_from_one_listener_with_its_own_columns(fake_dh):
+    app, trades = app_with_trades()
+    hub = events_of(app, "orders_trade")
+    a_rows, b_rows = [], []
+    hub.subscribe("a", lambda u, r: a_rows.append(u.added(["PF", "fill_quantity"])), ["PF", "fill_quantity"])
+    hub.subscribe("b", lambda u, r: b_rows.append(u.added(["PF", "fill_price"])), ["PF", "fill_price"])
+    listeners = [h for h in fake_dh if getattr(h.table, "name", None) == "orders_trade"]
+    assert len(listeners) == 1 and listeners[0].replay is False                        # one listener, no replay (as before)
+    listeners[0].fn(Rows(PF=[31001, 41002], fill_quantity=[65, 1], fill_price=[100.5, 2.0]), False)
+    assert a_rows == [{"PF": [31001, 41002], "fill_quantity": [65, 1]}]                # ALL rows: each strategy filters its own PFs
+    assert b_rows == [{"PF": [31001, 41002], "fill_price": [100.5, 2.0]}]
+    assert hub.stats()["rows"] == 2 and hub.columns == ("PF", "fill_quantity", "fill_price")
+
+
+def test_a_failing_strategy_does_not_lose_another_strategys_fills(fake_dh, capsys):
+    app, trades = app_with_trades()
+    hub = events_of(app, "orders_trade")
+    got = []
+    hub.subscribe("bad", lambda u, r: 1 / 0, ["PF"])
+    hub.subscribe("ok", lambda u, r: got.append(u.added(["PF"])), ["PF"])
+    [h for h in fake_dh if getattr(h.table, "name", None) == "orders_trade"][0].fn(Rows(PF=[1]), False)
+    assert got == [{"PF": [1]}] and hub.stats()["subscribers"]["bad"]["errors"] == 1
+    assert "the other subscribers are not affected" in capsys.readouterr().out
+
+
+def test_a_column_the_table_lacks_only_breaks_the_strategy_that_asked_for_it(fake_dh):
+    app, trades = app_with_trades()
+    hub = events_of(app, "orders_trade")
+
+    class Strict:
+        def added(self, cols):
+            if "nope" in cols:
+                raise KeyError("nope")
+            return {c: [7] for c in cols}
+
+        def modified(self, cols):
+            return None
+    got = []
+    hub.subscribe("typo", lambda u, r: None, ["PF", "nope"])
+    hub.subscribe("ok", lambda u, r: got.append(u.added(["PF"])), ["PF"])
+    hub._on_update(Strict(), False)
+    assert got == [{"PF": [7]}] and hub.stats()["subscribers"]["typo"]["errors"] == 1
+
+
+def test_resubscribing_replaces_and_a_missing_table_is_refused(fake_dh):
+    app, trades = app_with_trades()
+    hub = events_of(app, "orders_trade")
+    old, new = [], []
+    hub.subscribe("s", lambda u, r: old.append(1), ["PF"])
+    hub.subscribe("s", lambda u, r: new.append(1), ["PF"])
+    [h for h in fake_dh if getattr(h.table, "name", None) == "orders_trade"][0].fn(Rows(PF=[1]), False)
+    assert old == [] and new == [1]
+    empty = types.SimpleNamespace(shared={}, tables={}, ns={})
+    import pytest
+    with pytest.raises(RuntimeError, match="no table 'orders_ack'"):
+        events_of(empty, "orders_ack").subscribe("s", lambda u, r: None, ["PF"])

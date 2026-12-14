@@ -25,7 +25,7 @@ This has now bitten us three times, in every direction.
 | | order `QTY` | `orders_trade.fill_quantity` |
 |---|---|---|
 | India (CrossOrder) | **lots** | **exchange qty** — 1 NIFTY lot = 65, consistently |
-| US (LimitOrder) | **lots** | **either** — see below |
+| US (LimitOrder) | **lots** | **lots** (owner, 2026-12-14; it was "either" on 2026-12-08, below) |
 
 On 2026-12-08 the US engine on 150 gave both answers in the same tool, same `qty=1`, on **adjacent
 SPXW strikes**:
@@ -39,7 +39,12 @@ Both have lot size 100, so **`master.opt["lot"]` cannot tell you which it is.** 
 close for 100 lots against a 1-lot position; assuming quantity would size that second close at
 `1 // 100 = 0` and leave it silently open.
 
-**So derive the factor per portfolio from the engine's own echo:** you ordered N lots,
+**Owner, 2026-12-14: the US engine reports fills in LOTS (1 sent, 1 back); the 2026-12-08 behaviour below does not recur.** So US
+money is lots × LotSize × price: `tables.with_lots` multiplies turnover, M2M and P&L by the contract's lot size, and the Monitor applies
+it on the US market (India's fills are already exchange quantity, so no multiplier there). Scripts 24/27 still measure the factor
+(it comes out as 1) and still clamp their closes; both are cheap and stay until removed on purpose.
+
+The history, and why the scripts measure: **derive the factor per portfolio from the engine's own echo:** you ordered N lots,
 `original_volume` is what the exchange received, `original_volume / N` is the factor, and
 `fill_quantity` is in those units. That is `learn_unit()` in `24`/`26`; it runs on each portfolio's
 first fill, before the fill is used. Default the factor to 1 when unknown — that under-states what is
@@ -92,7 +97,8 @@ The base owns start, stop, the EXIT_AT time exit, exit-all, pause/resume and the
 script's `build()` holds only its own logic and hands the base its hooks with `self.bind(...)`. **Write a new strategy the same
 way — never its own stop/status/exit wiring.** Every entry must check `self.may_enter()` (that is what `algo_pause` switches).
 **Ticks come only from the shared Hub** (`algo/strategy/hub.py`): `self.follow_ticks(on_tick, columns, feed, FEED_TABLE)` and
-`sub.track(token, on)`. Never open a strategy's own listener, `input_table` or `where_in` on the price feed; `algo_hub()` shows its timings.
+`sub.track(token, on)`. **Order tables likewise:** `self.follow_events("orders_trade" | "orders_ack" | "orders_error", fn, columns, table)`.
+Never open a strategy's own listener, `input_table` or `where_in` on the feed or an order table; `algo_hub()` shows the timings.
 `06`, `17` (plain scripts by design) and `25`, `26` (order-test tools) are not classes.
 
 The engine's shared fields (server, account, algo id; on US also the plugin and MAX_TRIES) live once in the `[engine]` section
@@ -196,7 +202,7 @@ That was a check of the package **source**, not an execution test — this PC ha
 python -m pytest -q
 ```
 
-**888 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
+**894 pass; 8 fail, and those 8 are pre-existing** — six `06`-era tests in `test_examples.py`, the
 tick-exit test in `test_india_fut.py`, and one Postgres backup test. Treat any *other* failure as yours.
 
 `tests/conftest.py` **fakes Deephaven**, so a green suite says nothing about compatibility with a

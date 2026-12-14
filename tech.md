@@ -340,6 +340,8 @@ Each server has its own Postgres, so each keeps its own numbers. Without the var
 
 ## Expense, net M2M and currency (the console summary)
 
+**Lot size (2026-12-14).** US fills come back in LOTS (owner, 2026-12-14), so on the US market every money figure of `net_positions` and `strategy_totals` -- buy and sell value, turnover, realised, M2M, expense -- is quantity × the contract's lot size × price (`with_lots`, the master's `LotSize` via `lot_table`; a token without one counts 1). Before this fix the US option figures, and so the US turnover and M2M limits, were 100× too small for SPXW. India's fills are exchange quantity: no multiplier. Averages stay a price per unit and quantities stay as reported.
+
 `net_positions` (algo/strategy/tables.py) gives every traded instrument `M2M` = the GROSS result (realised + unrealised), `Expense` and `NetM2M = M2M - Expense`. The summary window shows, in this order: REALISED, UNREALISED, GROSS M2M (their sum), EXPENSE,
 NET M2M (gross less expense); the positions table has the same two columns. The expense is rupees per crore (1.0E7) of the value BOUGHT and of the value SOLD, by instrument kind, from `Market.expense_per_crore`:
 NSE futures 600 buy / 5,400 sell, options 5,625 / 20,328, equity 200 / 200 (US: none, so no expense tiles). The kind of each instrument comes from the contract master (`kind_table`: its own option, future and equity lists), and only a token the master
@@ -514,9 +516,19 @@ to p50 49.5 / p99 151 ms, with one 599 ms cycle. A forced `System.gc()` was not 
 `ExplicitGCInvokesConcurrent`, so it would be a full stop-the-world collection on a live trading session. **Next time: build test tables inside a Deephaven
 liveness scope and release the scope at the end, run after the close, and check the performance log afterwards that the test's nodes have stopped.**
 
-## The Hub: one listener per shared table — the price path is built, the order tables are planned
+## The Hub: one listener per shared table — prices and order tables built (fan-out); per-PF queues and the fills ledger planned
 
-**Status (2026-12-14): the price path is built (`algo/strategy/hub.py`); the order-table path below is still the plan.** Not yet run on a box.
+**Status (2026-12-14): built in `algo/strategy/hub.py` — the price path, and a fan-out for `orders_trade`, `orders_ack` and `orders_error`. The per-PF
+queues, the replay with de-duplication and the shared fills ledger below are still the plan.** Not yet run on a box.
+
+**Built: the order tables (`EventHub`).** One listener per order table, made on the first `self.follow_events("orders_trade", on_trade, columns, table)`.
+Each update is decoded once with the union of the columns asked for, and every subscriber gets **all** its rows through the same `added(cols)` /
+`modified(cols)` its own listener used to see: nothing is filtered, merged or dropped, so each strategy still picks out its own portfolios and nets its own
+fills exactly as before. `do_replay=False`, as every strategy had. Callbacks run on the listener thread, one after the other; an exception in one, or a column
+it asked for that the table lacks, reaches only that strategy. The 10 strategies that read fills (13, 19, 21, 22, 23, 08, 14, 20, 24, 27) use it;
+`orders_ack` and `orders_error` have no reader yet, so no listener is opened for them until somebody subscribes. `algo_hub()` shows every hub's timings.
+This removes the duplicate listeners and decodes; it deliberately does not change fill accounting (hard rule 4) -- moving `learn_unit()` and the netting
+into one ledger is the next step, and it needs a box.
 
 **Built: the price path.** Every live strategy used to build its own token `input_table`, its own `fo_market_data.where_in(keys).where("ltp > 0").view(...)`
 (a filter node over the whole feed: 0.52 ms/s each on 130), its own listener and its own key-editing thread. Now one `Hub` per feed owns all of that:
