@@ -403,3 +403,143 @@ VWAP in the middle 50% of its basket, which works against a 3-sigma move. How ma
 
 `docker-compose.yml` on 130 adds `ALGO_STATE_STORE: "postgres"` and mounts `fo_market_data` writable (no `:ro`) so the end-of-day save can write there. 131 also sets `ALGO_MARKET=US` and `ALGO_NATS_IP`;
 104 sets `ALGO_NATS_IP`. The compose files are not in this repository. The day timer (`day_auto`) is started from `init.py`, not from the compose file; `day_auto(stop=True)` switches it off until the next restart.
+
+## Benchmarking every service and strategy — to be built, starting now
+
+**Status.** Today only two things are measured: the candle batch time (`SLOW_BATCH_MS`, one log line a minute when a batch exceeds 250 ms, no percentiles) and the NATS service's counters (the
+bridge log line: sent / ok / failed / timeout / dropped, waiting, last ms). Everything below is to be added. From now on **every new service or strategy ships with its own timing hook and a
+baseline number in this file, and the baseline is re-run on each wheel release** (DEPLOY.md), so a slowdown is seen when it is introduced and not months later.
+
+**Two views, both needed.** All Python runs on one thread under the GIL (section 8), so a per-service breakdown alone can look fine while the shared Deephaven update thread falls behind
+its 250 ms budget: every table in the update cycle waits for the slowest batch. So measure (1) the shared thread and (2) each service and strategy, and read them together.
+
+**Method.**
+
+* `time.perf_counter_ns()` around the hot paths. Report **p50, p95 and p99 and the max**, never only the average: a candle batch of 0.4 to 0.9 s hides in a mean.
+* **Wall time and CPU time separately** (`time.thread_time_ns()` beside the wall clock): the difference is time spent waiting, for the GIL, the network or another listener. A slow
+  callback that is mostly waiting is a different problem from one that is mostly computing.
+* The hooks must cost almost nothing on the update thread: one `perf_counter_ns()` pair and a write into a fixed-size ring buffer (no allocation, no table read, no formatting), with
+  the percentiles computed off the hot path. An off switch (an environment variable) so a hook can be disabled if it ever shows up in its own numbers.
+* Publish the results as a live table (`bench`: name, count, p50, p95, p99, max, window) from a worker thread every few seconds, the same way the other live tables are made, so they can
+  be read in the IDE and saved with the end-of-day files.
+
+**1. Shared and thread-level numbers (do these first).**
+
+| What | Numbers |
+|---|---|
+| Update thread, per batch | time in the listener's decode and enqueue, time in direct listener callbacks on the update thread, time blocked behind other work (wall minus CPU) |
+| Candle batch (`fo_market_data` -> candles) | processing ms against the 250 ms budget (India host, all 85,957 instruments: median 0.4 to 0.9 s), input rows changed per batch, closed bars emitted per batch |
+| Process and memory | container CPU %, Python thread CPU % (the India host averaged about 70%, peaking at 100%), RSS and heap growth over the session, row counts of `candles`, `straddle_series`, `orders_trade`, `orders_ack`, `orders_error` |
+
+**2. Per-service and per-strategy numbers.**
+
+| Service | Numbers |
+|---|---|
+| `algo.Hub` (once built), event path | per-strategy queue depth, oldest-item age (lag), replay and dedup time, quarantine trigger count and the time to flatten |
+| `algo.Hub`, filter and health | time to update the filter table when keys change, per-table staleness age (`feed_health`) |
+| `algo.Hub`, price path (only if the optional price cache is built) | conflation ratio (raw rows in against dirty tokens notified), Tick build and swap time, worker callback duration |
+| NATS service and bridges | round-trip ms per command type (subscribe, pause, apply, unpause, squareup, unsubscribe), queue depth and `max_in_flight` use, counts by status (ok, timeout, full, disconnected, blocked, no_responders, bad_reply) |
+| Each strategy | signal and listener callback ms, active portfolio count against `MAX_PORTFOLIOS` and the engine's plugin-slot use |
+| `absolute()` / `relative()` | call ms, split into `size_cached` hits (same row count), live table reads after a new batch, and master / Parquet lookups |
+| Registry, `PfStates`, Monitor, EOD | Postgres upsert and transaction ms and the retry and error count (when `ALGO_STATE_STORE=postgres`), `PfStates` notification time, the Monitor's limit-evaluation time, `eod_save()` duration and file size |
+
+**Order of work.**
+
+1. Add the timing hooks to the hot paths first, before any Hub code: the candle batch handler (keep `SLOW_BATCH_MS`, add the percentiles), the strategies' `orders_*` and tick listeners, and
+   the NATS command calls (the service already times each request; keep its numbers and add the percentiles).
+2. Run a **baseline pass on a representative tick and candle load** and record p50, p95 and p99 for update-thread decode against callback time, and for the candle batch. That answers whether
+   decode, or fan-out across the listeners, is actually using the budget. Write the baseline (date, host, load) into this file.
+3. Only then decide how much of the Hub below is justified; its Step 0 is this baseline.
+4. After that, every strategy and service added gets its row in the tables above and a baseline of its own.
+
+## Planned: the Hub (one listener per shared order table) — to be built
+
+**Status: designed, not built.** Nothing below exists in the code yet; this is the plan to execute. Items marked **[verify on a box]** have not been checked: this PC has no Java, so no
+Deephaven behaviour can be tested here.
+
+**The problem.** Every strategy reads the same Kafka-fed tables. Each strategy opens its own listeners (about four listener sites per script, plus a tick worker thread and an `orders_trade`
+retry timer), so the same `orders_trade` chunk is decoded once per strategy, and each US script carries its own copy of the fill accounting (`lots_filled`, `learn_unit`, duplicate-fill
+handling). It is not polling (Deephaven pushes updates), but all of that Python runs on the one update thread (section 8), and that thread is already over budget: candle batches take a
+median of 0.4 to 0.9 s against the 250 ms `SLOW_BATCH_MS` limit in `algo/data/candles.py`. Anything added to that thread must cost almost nothing. The duplication has not been profiled
+yet; the above comes from reading the code and from the candle timings.
+
+**Scope decision.** The hub owns `orders_trade`, `orders_ack` and `orders_error` (and `strategy_events` if useful). **Candles keep their existing direct listener on `fo_market_data`**: the
+250 ms-budgeted candle path does not go behind a new component. **`fo_market_data` stays out of the hub** until profiling shows duplicate listening on it is a real bottleneck; the
+strategies' tick listeners already read a `where_in`-filtered view of it, so the duplication there is small. A shared price cache is an optional later step (below).
+
+**Step 0: measure before building** (the baseline pass in the Benchmarking section above). Time the listener's decode on the update thread separately from the callbacks on the worker threads,
+first on today's per-strategy listeners, to know what the duplication really costs. The hub's listener must then stay near zero cost: extract the chunk's columns as NumPy arrays or
+plain lists, never build one object per row, and build per-row objects lazily and only for keys somebody subscribed to.
+
+```
+Kafka -> Deephaven tables (engine)   orders_trade | orders_ack | orders_error           (fo_market_data and candles: unchanged, outside the hub)
+              | one listener each; the engine itself drops rows nobody subscribed to (filter table, below)
+              v
+        HUB   decode columns once, hand off to worker thread(s) so the update thread returns at once
+              EVENTS  trade / ack / error -> one lossless FIFO per subscribing strategy
+              FILLS   ledger  wire pf -> net lots, average price, unit factor (computed once; `learn_unit()` lives here)
+              HEALTH  age of the last update per table, and each queue's lag   -> table `feed_health`
+              v
+        strategies   PUSH self.on_trade(pfs, fn) / on_ack / on_error for their own PFs      PULL hub.filled(pf), hub.feed_age()
+```
+
+**Events: a lossless ordered FIFO per subscriber.** Every event matters and the order matters, so nothing is conflated or dropped, and the queue is deliberately unbounded (a cap forces a
+choice between blocking the update thread and losing a fill). It is watched instead: past a high-water mark (about 10,000 events or 5 s of lag) the hub logs loudly, shows the lag in
+`feed_health` and blocks that strategy's entries (the quarantine policy below). Each strategy has its own queue, so a slow one cannot delay the others.
+
+**Ordering and workers.** One event worker to start with. If event workers are ever scaled out, the worker count is **fixed at startup** (no elastic resizing) and an event goes to worker
+`hash(wire pf) % N`, where the wire PF is `user * 10000 + pf`. The key is the portfolio, not the strategy, so a portfolio's stream never jumps workers mid-flight, including when a
+restarted strategy re-adopts its book. Callbacks run on the workers, never on the update thread, and an exception in one strategy is logged without stopping the worker.
+
+**Idempotent replay: one dedup key per table.** On start the hub replays each table once through the same path as the live stream, so a restart neither loses nor double-counts an event.
+`orders_trade`: (PF, order number, fill number), as `dedup_fills` does today. `orders_ack` and `orders_error` need their own explicit key, **not** the trade one. This repo does not define
+their columns (they come from `init.py` and Kafka); the natural key is Kafka partition + offset if the tables carry them, otherwise (PF, order number, status/error code, time)
+**[verify on a box]**. The key is fixed per table before replay is written.
+
+**The dynamic filter.** The subscribed PFs are an updatable **filter table** (an `input_table` of allowed wire PFs) joined to the source table, so strategies starting and stopping add and
+remove keys by editing that table; the `where_in` is never re-bound in a closure. Edits to an input table must not be made from inside a listener (the tick scripts already route them through
+a worker thread). What is **not** known yet is atomicity: the expectation is that a filter change takes effect between update cycles, so a chunk is filtered entirely by the old set or entirely
+by the new one, never half and half **[verify on a box]**. Until then a strategy must not depend on seeing the very first event after it subscribes: it takes one snapshot of its own PFs on a
+worker thread (never in a listener) when it subscribes.
+
+**Quarantine policy: when a strategy's queue crosses the lag threshold.** Entries are blocked first and the queue is **kept and drained, never dropped**. What happens to open positions
+depends on the market, because the two markets close differently:
+
+* **India:** if the lag persists beyond a set time (not on a brief spike), the strategy's active portfolios are squared up through the NATS path, which does not depend on the hub: the engine
+  closes whatever it holds and needs no fill data. Then the strategy stops.
+* **US: no squareup, ever** (hard rule 3 and the owner's rule that the US scripts close only with their own limit orders). A quarantined strategy's fill view is the stale one, and a limit close
+  sized from stale fills risks the lots-versus-quantity error of hard rule 4. So: block entries, alarm the operator, and give that one strategy a **fallback direct listener on
+  `orders_trade`** (the pre-hub path) so `close_out()` can still size its closing orders from real fills. Closing remains the operator's or the strategy's own `close_out`, not an automatic
+  squareup.
+
+**Rules for the hub's code.**
+
+* **CLAUDE.md hard rule 5 applies in full:** never read a live table from inside a table listener. `to_pandas` or any snapshot of a refreshing table on the update-processing thread raises
+  `Previous values requested or inconsistent`, and **Deephaven then drops the listener, so every later update is silently lost.** Inside the listener use only the values in the update chunk.
+  Snapshots (the subscribe snapshot above) are taken on a worker thread. `exec_ctx` supplies the query context but does not make a read in a listener legal.
+* The listener only decodes and puts, and each row is wrapped in try/except so one bad row cannot kill it (the same discipline as a fill listener today). The hub reports health and restarts
+  its listener automatically if it is dropped; like `watch()` it follows a table that is restarted.
+* A strategy's `stop()` drops its subscriptions, removes its keys from the filter table and discards its queue only after the close-out is finished, so a stopped strategy costs nothing.
+
+**Optional later: a price cache.** Only if profiling shows duplicate listening on `fo_market_data` is a real bottleneck. Prices may be conflated (only the newest matters): the hub would
+swap one immutable `Tick(ltp, bid, ask, ts, seq)` reference per token (atomic under the GIL, no lock; a seqlock is for in-place writes or separate processes, neither applies here), built
+lazily only for subscribed tokens from the chunk's arrays, with `seq` and `ts` letting a strategy ask "changed?" and "how old?". A strategy subscribing to a quiet token would take one snapshot
+on a worker thread so it is not left without a price until the next tick. This path never touches the candle listener.
+
+**Order of work.**
+
+0. Step 0 above: measure listener decode time and callback time, on the existing per-strategy listeners.
+1. The hub with `orders_trade` only: the event FIFO, replay and de-duplication, the filter table, `feed_health`, the shared fills ledger (so `learn_unit()` lives once).
+2. `orders_ack` and `orders_error`, each with its own dedup key; the quarantine policy.
+3. Move the strategies over by editing the base classes (`self.on_trade`) and deleting each script's own `start_trade_listener` and fill code, **one script at a time, proved on a box first.
+   The safe first one is `examples/live/us/20_us_directional_1min_scalp_dryrun.py`: its `DRY_RUN = True` sends no order, so the fill path can be exercised with no risk.**
+4. Only then, if the numbers justify it, the optional price cache.
+
+**Pros.** The order-table cost no longer grows with the number of strategies; fill accounting and `learn_unit()` exist once instead of in every US script; one place shows lag and staleness
+and can block entries; fewer threads and one decoded copy in memory; no snapshot of a live table is ever needed in a listener.
+
+**Cons and how they are contained.** One listener failing blinds every strategy at once (wrap each row, publish health, restart the listener automatically, and the US fallback listener
+above). A queue hop adds a small delay (negligible at one-minute bars, not free for tick scalping). A stuck subscriber can grow memory (the lag alarm and the entry block are the safety valve;
+events are never dropped). Filter edits and the first event after a subscribe depend on update-cycle behaviour that is **[verify on a box]**. The migration touches 12 scripts, of which
+`19`, `23`, `24`, `27` and `28` have no tests of their own, so it can only be proven on a box. If strategies ever ran as separate processes this design would not hold; that would need
+shared memory or a message bus, a much heavier change.
