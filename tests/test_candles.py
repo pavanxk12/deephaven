@@ -37,26 +37,34 @@ def test_candle_ohlc_and_volume_delta():
     # first tick of the minute starts the candle; the next minute closes it
     assert out == [(1, 60, 10, 12, 9, 11, 40, 0.0)]          # volume 140 - first_vol 100
     agg.flush(180)
-    assert out[1] == (1, 120, 20, 20, 20, 20, 10, 0.0)  # 150 - 140 carried from the previous candle; CVD stays 0.0 because these ticks carry no ltq
+    assert out[1] == (1, 120, 20, 20, 20, 20, 10, 0.0)  # 150 - 140 carried from the previous candle; di 0.0: no depth given
 
 
-def test_cvd_is_the_tick_rule_running_total_of_ltq_and_carries_across_bars():
-    """CVD is built from `ltq` (each individual trade's size), not from the volume delta: +ltq on an up-tick,
-    -ltq on a down-tick, and an unchanged price keeps the direction of the last move. It is cumulative from
-    the start of the day -- a fresh aggregator is built each day -- so it is NOT reset at a bar boundary."""
+def test_di_is_summed_per_bar_and_resets_at_the_next_bar():
+    """Each tick's di is added to its bar; a depth-only update (add_di) goes to the open bar; a new bar starts from 0."""
     out, emit = collect()
     agg = CandleAggregator(emit, start_min=0)
-    for sec, price, vol, ltq in ((60, 10, 100, 5),      # the day's first tick: no previous price, so direction 0
-                                 (70, 12, 110, 3),      # up   -> +3
-                                 (80, 9, 130, 4),       # down -> -4
-                                 (90, 9, 134, 2)):      # unchanged -> keeps the last direction (down) -> -2
-        agg.tick(1, price, vol, sec, ltq)
+    agg.tick(1, 10, 100, 60, 0.5)
+    agg.tick(1, 12, 110, 70, -0.25)
+    agg.add_di(1, 0.25)                                 # the book moved, no trade
+    agg.add_di(2, 0.9)                                  # no open bar for token 2: dropped
     agg.flush(120)
-    assert out[0][:7] == (1, 60, 10, 12, 9, 9, 34) and out[0][7] == -3.0
+    assert out[0][:7] == (1, 60, 10, 12, 10, 12, 10) and out[0][7] == 0.5
 
-    agg.tick(1, 11, 140, 125, 6)                        # up -> +6, carried on from -3
+    agg.tick(1, 11, 140, 125, 0.1)
     agg.flush(180)
-    assert out[1][7] == 3.0
+    assert out[1][7] == 0.1
+    assert len(out) == 2
+
+
+def test_di_of_a_feed_batch_is_the_five_level_imbalance():
+    import numpy as np
+    from algo.data.candles import Candles
+    NULL = -2147483648                                  # Deephaven's null int
+    ch = {"b0q": [30, 0, NULL], "b1q": [10, 0, 5], "b2q": [0, 0, 0], "b3q": [0, 0, 0], "b4q": [0, 0, 0],
+          "a0q": [10, 0, 5], "a1q": [10, 0, 0], "a2q": [0, 0, 0], "a3q": [0, 0, 0], "a4q": [0, 0, 0]}
+    di = Candles._di(ch, 3)
+    assert np.allclose(di, [(40 - 20) / 60, 0.0, 0.0])   # empty book -> 0; a null level counts as 0
 
 
 def test_ticks_before_start_build_nothing_but_track_volume():
