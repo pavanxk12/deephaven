@@ -6,6 +6,7 @@
 #       di <= -DI_HIGH -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
 #       otherwise      -> nothing (an arm stays)
 #     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
+#     An arm waits at most ARM_MAX_BARS bars after the arming bar; no trigger by then -> forgotten.
 #   TRIGGER: the armed option's own candle di <= OPT_DI_MAX (its candle of the arming minute or later)
 #       -> the other side, if running, is SQUARED UP, and this side is switched on. Only one side churns at a time.
 #   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT both sides are squared up and unsubscribed.
@@ -51,6 +52,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: PE side; di <= -DI_HIGH: CE side
         MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
         OPT_DI_MAX = float(P["OPT_DI_MAX"])              # ... and its own latest candle di <= this, else not switched on
+        ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
         TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
         SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET
         UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
@@ -93,6 +95,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
         opt_di = {}                                       # option token -> its latest 1-minute candle di
         opt_min = {}                                      # option token -> the minute (ns) of that candle
+        BAR_NS = int(app.shared.get("candle_seconds", 60)) * 1_000_000_000      # one candle bar, in ns
         sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None,
                      "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
                  for s in ("PE", "CE")}
@@ -258,7 +261,8 @@ class NiftyDiChurn(IndiaSelfClosing):
                     return
                 seen = opt_min.get(token)
                 odi = opt_di.get(token)
-                if seen is None or seen < armed["since"] or odi is None or odi > OPT_DI_MAX:
+                if (seen is None or seen < armed["since"] or seen > armed["since"] + ARM_MAX_BARS * BAR_NS
+                        or odi is None or odi > OPT_DI_MAX):
                     return                                       # no candle of it since the arm, or its di does not agree yet
                 if sides[side]["state"] != "IDLE":
                     return                                       # still winding down from before: stays armed
@@ -289,6 +293,9 @@ class NiftyDiChurn(IndiaSelfClosing):
                     di, fut_min, last["minute"] = float(d), pd.Timestamp(minute).value, minute
             if di is not None:
                 last["di"] = di
+                with lock:                                       # a future bar past the arm's last bar: the arm is forgotten
+                    if armed["side"] is not None and fut_min > armed["since"] + ARM_MAX_BARS * BAR_NS:
+                        disarm(f"its option did not agree within {ARM_MAX_BARS} bars")
                 on_signal(di, fut_min)                           # arm first ...
             check_trigger()                                      # ... then the armed option's di (this batch may carry its candle)
 
