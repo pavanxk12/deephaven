@@ -2,8 +2,8 @@
 # NIFTY future (the bar's summed 5-level depth imbalance). Every number is in params.ini, section [nifty_churning_adaptive].
 #
 #   ARM, every minute (a new candle of the future):
-#       di >= DI_HIGH  -> arm the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
-#       di <= -DI_HIGH -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
+#       di >= DI_HIGH  -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
+#       di <= -DI_HIGH -> arm the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
 #       otherwise      -> nothing (an arm stays)
 #     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
 #     An arm waits at most ARM_MAX_BARS bars after the arming bar (only while its side still winds down); then forgotten.
@@ -49,7 +49,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         STRATEGY = P["STRATEGY"]
         PF_START = int(P["PF_START"])
         UNDERLYING = str(P["UNDERLYING"]).upper()
-        DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: PE side; di <= -DI_HIGH: CE side
+        DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: CE side; di <= -DI_HIGH: PE side
         MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
         ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
         TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
