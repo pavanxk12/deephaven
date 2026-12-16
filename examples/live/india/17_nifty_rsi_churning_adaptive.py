@@ -1,13 +1,14 @@
 # NIFTY DEPTH-IMBALANCE CHURNING -- the engine's Churning module on ONE option at a time, switched by the candles' `di` column of the nearest
 # NIFTY future (the bar's summed 5-level depth imbalance). Every number is in params.ini, section [nifty_churning_adaptive].
 #
-#   Every minute (a new candle of the future):
-#       di >= DI_HIGH  -> the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
-#       di <= -DI_HIGH -> the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
-#       otherwise      -> nothing
+#   ARM, every minute (a new candle of the future):
+#       di >= DI_HIGH  -> arm the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
+#       di <= -DI_HIGH -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
+#       otherwise      -> nothing (an arm stays)
+#     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
+#   TRIGGER: the armed option's own candle di <= OPT_DI_MAX (its candle of the arming minute or later)
+#       -> the other side, if running, is SQUARED UP, and this side is switched on. Only one side churns at a time.
 #   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT both sides are squared up and unsubscribed.
-#   That side is switched on only if it is IDLE (unsubscribed). Already running, or still winding down: nothing.
-#   If the OTHER side is running it is SQUARED UP first: only one side churns at a time.
 #
 #   Two portfolios, always the same numbers: one for the PE side, one for the CE side. A side is unsubscribed when it is done, so the
 #   next time it starts it can subscribe whatever option the price rule picks then.
@@ -91,6 +92,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
         opt_di = {}                                       # option token -> its latest 1-minute candle di
+        opt_min = {}                                      # option token -> the minute (ns) of that candle
         sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None,
                      "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
                  for s in ("PE", "CE")}
@@ -140,21 +142,6 @@ class NiftyDiChurn(IndiaSelfClosing):
             return best
 
         # ---- switching sides -----------------------------------------------------------------------------------------------
-        def choose(side):
-            """The option to switch this side on with, or None: the pick (>= MIN_PREMIUM, closest), and its own latest candle di must
-            be <= OPT_DI_MAX. Checked BEFORE the other side is touched, so a refused option squares nothing up."""
-            got = pick(side)
-            if got is None:
-                print(f"{STRATEGY}: {side} side wanted but no option at >= {MIN_PREMIUM:g} has a price yet")
-                return None
-            token, px = got
-            odi = opt_di.get(token)
-            if odi is None or odi > OPT_DI_MAX:
-                print(f"{STRATEGY}: {side} side wanted, {m.symbol_of.get(token, token)} at {px:g} has di "
-                      f"{'-' if odi is None else format(odi, '+.2f')} (needs <= {OPT_DI_MAX:g}): not switched on")
-                return None
-            return got
-
         def activate(side, got):
             s = sides[side]
             token, px = got
@@ -227,27 +214,68 @@ class NiftyDiChurn(IndiaSelfClosing):
                 print(f"{STRATEGY}: {side} side PF {s['pf']} unsubscribe FAILED -- tried again on its next E = X row")
             run_steps(side, f"{side} unsub", [("unsubscribe", "unsubscribe", payload(token))], after_ok=done, after_fail=failed)
 
-        def on_signal(di):
+        # ARM and TRIGGER:
+        #   the future's di ARMS a side: the option is picked then (>= MIN_PREMIUM, closest) and remembered.
+        #   that option's own candle di <= OPT_DI_MAX (its candle of the arming minute or later) TRIGGERS it: only then is the other side
+        #   squared up and this side switched on. A future di for the OTHER side replaces the arm (the old one is forgotten).
+        armed = {"side": None, "token": None, "px": None, "since": None, "fut_di": None}
+
+        def disarm(why=""):
+            if armed["side"] is not None and why:
+                print(f"{STRATEGY}: {armed['side']} arm on {m.symbol_of.get(armed['token'], armed['token'])} dropped ({why})")
+            armed.update(side=None, token=None, px=None, since=None, fut_di=None)
+
+        def may_trade():
+            return self.in_window() and self.may_enter() and self.sending
+
+        def on_signal(di, minute):
+            """The future's di: arm (or re-arm) a side."""
             want = "PE" if di >= DI_HIGH else "CE" if di <= -DI_HIGH else None
-            if want is None or not self.in_window() or not self.may_enter() or not self.sending:
+            if want is None or not may_trade():
                 return
-            other = "CE" if want == "PE" else "PE"
             with lock:
+                if armed["side"] == want:
+                    return                                       # already armed for this side: keep its option
+                if armed["side"] is not None:
+                    disarm(f"future di {di:+.2f} now says {want}")
                 if sides[want]["state"] != "IDLE":
-                    return                                       # running, or still winding down: nothing
-                got = choose(want)
+                    return                                       # this side is running or winding down: nothing to arm
+                got = pick(want)
                 if got is None:
-                    return                                       # no option fits: the other side keeps running
+                    print(f"{STRATEGY}: {want} side: future di {di:+.2f} but no option at >= {MIN_PREMIUM:g} has a price yet")
+                    return
+                armed.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
+                print(f"{STRATEGY}: {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}; "
+                      f"triggers when its di <= {OPT_DI_MAX:g}")
+
+        def check_trigger():
+            """The armed option's own di: trigger (square up the other side, switch this side on)."""
+            if armed["side"] is None or not may_trade():
+                return
+            with lock:
+                side, token = armed["side"], armed["token"]
+                if side is None:
+                    return
+                seen = opt_min.get(token)
+                odi = opt_di.get(token)
+                if seen is None or seen < armed["since"] or odi is None or odi > OPT_DI_MAX:
+                    return                                       # no candle of it since the arm, or its di does not agree yet
+                if sides[side]["state"] != "IDLE":
+                    return                                       # still winding down from before: stays armed
+                other = "CE" if side == "PE" else "PE"
+                px = ltp.get(token, armed["px"])
+                print(f"{STRATEGY}: {side} TRIGGERED -- {m.symbol_of.get(token, token)} di {odi:+.2f} (armed by future di {armed['fut_di']:+.2f})")
+                disarm()
                 if sides[other]["state"] == "ACTIVE":
-                    wind_down(other, f"di {di:+.2f} switched to {want}", squareup=True)
-                activate(want, got)
+                    wind_down(other, f"{side} triggered", squareup=True)
+                activate(side, (token, px))
 
         # ---- the candles: prices of the chain, and di of the future once a minute ---------------------------------------
         def on_candle(update, is_replay):
             ch = update.added(["token", "Close", "Minute", "di"])
             if ch is None:
                 return
-            di = None
+            di = fut_min = None
             for tok, close, minute, d in zip(ch["token"], ch["Close"], ch["Minute"], ch["di"]):
                 tok = int(tok)
                 if tok not in WANTED:
@@ -255,12 +283,14 @@ class NiftyDiChurn(IndiaSelfClosing):
                 if close is not None and close > 0:
                     ltp[tok] = float(close)
                 if d is not None and tok != FUTURE:
-                    opt_di[tok] = float(d)                       # each option's latest candle di
+                    opt_di[tok] = float(d)                       # each option's latest candle di ...
+                    opt_min[tok] = pd.Timestamp(minute).value    # ... and the minute it is of
                 if tok == FUTURE and d is not None:
-                    di, last["minute"] = float(d), minute
+                    di, fut_min, last["minute"] = float(d), pd.Timestamp(minute).value, minute
             if di is not None:
                 last["di"] = di
-                on_signal(di)
+                on_signal(di, fut_min)                           # arm first ...
+            check_trigger()                                      # ... then the armed option's di (this batch may carry its candle)
 
         # ---- strategy_events: the hits and E = X --------------------------------------------------------------------------
         def side_of_wire(wire_pf):
@@ -375,6 +405,13 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         def report():
             print(f"   future {FUTURE}  last di {last['di'] if last['di'] is None else format(last['di'], '+.2f')}  at {last['minute']}")
+            if armed["side"]:
+                t = armed["token"]
+                odi = opt_di.get(t)
+                print(f"   ARMED {armed['side']}: {m.symbol_of.get(t, t)} (picked at {armed['px']:g}, future di {armed['fut_di']:+.2f}), "
+                      f"its di now {'-' if odi is None else format(odi, '+.2f')}, triggers at <= {OPT_DI_MAX:g}")
+            else:
+                print("   not armed")
             for side, s in sides.items():
                 tok = s["token"]
                 print(f"   {side}  PF {s['pf']}  {s['state']:<7}  token {tok or '-'} {m.symbol_of.get(tok, '') if tok else ''}"
