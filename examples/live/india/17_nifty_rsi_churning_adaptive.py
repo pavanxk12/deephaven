@@ -49,6 +49,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         UNDERLYING = str(P["UNDERLYING"]).upper()
         DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: PE side; di <= -DI_HIGH: CE side
         MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
+        OPT_DI_MAX = float(P["OPT_DI_MAX"])              # ... and its own latest candle di <= this, else not switched on
         TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
         SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET
         UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
@@ -89,6 +90,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         # ---- state ---------------------------------------------------------------------------------------------------------
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
+        opt_di = {}                                       # option token -> its latest 1-minute candle di
         sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None,
                      "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
                  for s in ("PE", "CE")}
@@ -138,12 +140,23 @@ class NiftyDiChurn(IndiaSelfClosing):
             return best
 
         # ---- switching sides -----------------------------------------------------------------------------------------------
-        def activate(side):
-            s = sides[side]
+        def choose(side):
+            """The option to switch this side on with, or None: the pick (>= MIN_PREMIUM, closest), and its own latest candle di must
+            be <= OPT_DI_MAX. Checked BEFORE the other side is touched, so a refused option squares nothing up."""
             got = pick(side)
             if got is None:
                 print(f"{STRATEGY}: {side} side wanted but no option at >= {MIN_PREMIUM:g} has a price yet")
-                return
+                return None
+            token, px = got
+            odi = opt_di.get(token)
+            if odi is None or odi > OPT_DI_MAX:
+                print(f"{STRATEGY}: {side} side wanted, {m.symbol_of.get(token, token)} at {px:g} has di "
+                      f"{'-' if odi is None else format(odi, '+.2f')} (needs <= {OPT_DI_MAX:g}): not switched on")
+                return None
+            return got
+
+        def activate(side, got):
+            s = sides[side]
             token, px = got
             s.update(state="ACTIVE", token=token, first_fill=None, why="")
             print(f"{STRATEGY}: {side} side ON -- PF {s['pf']} token {token} ({m.symbol_of.get(token, token)}) at {px:g}")
@@ -222,9 +235,12 @@ class NiftyDiChurn(IndiaSelfClosing):
             with lock:
                 if sides[want]["state"] != "IDLE":
                     return                                       # running, or still winding down: nothing
+                got = choose(want)
+                if got is None:
+                    return                                       # no option fits: the other side keeps running
                 if sides[other]["state"] == "ACTIVE":
                     wind_down(other, f"di {di:+.2f} switched to {want}", squareup=True)
-                activate(want)
+                activate(want, got)
 
         # ---- the candles: prices of the chain, and di of the future once a minute ---------------------------------------
         def on_candle(update, is_replay):
@@ -238,6 +254,8 @@ class NiftyDiChurn(IndiaSelfClosing):
                     continue
                 if close is not None and close > 0:
                     ltp[tok] = float(close)
+                if d is not None and tok != FUTURE:
+                    opt_di[tok] = float(d)                       # each option's latest candle di
                 if tok == FUTURE and d is not None:
                     di, last["minute"] = float(d), minute
             if di is not None:
