@@ -18,7 +18,8 @@ One folder per market, each with its own `params.ini` (one section per strategy,
 | `india/19_dip_bounce_call_spread.py` | `dipbounce` | bull call spread after an oversold bounce (MultiCross) |
 | `india/23_dip_bounce_put_spread.py` | `dipput` | put credit spread, per-DTE strikes, with the roll (MultiCross) |
 | `india/28_straddle_models.py` | `straddle_models` | switches the engine's own STRADDLE module on, one portfolio per model, with a stepped M2M trail |
-| `india/06_nifty_rsi_churning.py`, `india/17_nifty_rsi_churning_adaptive.py` | `nifty_churning`, `nifty_churning_adaptive` | NIFTY option churning on a 5-minute RSI; plain scripts, not classes |
+| `india/06_nifty_rsi_churning.py` | `nifty_churning` | NIFTY option churning on a 5-minute RSI; a plain script, not a class |
+| `india/17_nifty_rsi_churning_adaptive.py` | `nifty_churning_adaptive` | NIFTY churning switched by the candles' `di` of the future: one side (PE or CE) at a time on two fixed PFs |
 | `india/25_spread_order_test.py` | | an order-test tool, not a strategy |
 | `us/08_us_basket_rsi_crossorder.py` | `meanrevert` | US basket, 5-minute RSI, spread-gated LimitOrder entries and exits |
 | `us/14_us_directional_crossorder.py` | `directional` | the US version of 13 |
