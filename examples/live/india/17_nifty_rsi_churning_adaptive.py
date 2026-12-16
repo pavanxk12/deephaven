@@ -17,7 +17,8 @@
 #       ACTIVE  -> first fill on orders_trade: Pause -> apply target = fill + TGT_OFFSET,
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
-#       ACTIVE  -> the other side is switched on: Pause                                                 -> WINDING
+#       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
+#       ACTIVE  -> the other side is switched on: Pause -> PAUSING; the Pause ACKed ok                    -> WINDING
 #       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
 # Start: algo_start("nifty_churning_adaptive"). Then algo_status / algo_exit / algo_stop("nifty_di_churn"),
@@ -88,8 +89,10 @@ class NiftyDiChurn(IndiaSelfClosing):
         # ---- state ---------------------------------------------------------------------------------------------------------
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
-        sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None}
+        sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None,
+                     "flat": False, "actpos": ""}                  # from its latest strategy_events actpos row
                  for s in ("PE", "CE")}
+        MAXQTY = int(CHURN["maxqty"])
         last = {"di": None, "minute": None}
 
         def payload(token, **extra):
@@ -104,7 +107,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         PAUSE = {"Action": "Pause", "USERIDENTIFIER": USER, "user_id": USER}
         UNPAUSE = {"Action": "UnPause", "USERIDENTIFIER": USER, "user_id": USER}
 
-        def run_steps(side, label, steps, after_ok=None):
+        def run_steps(side, label, steps, after_ok=None, after_fail=None):
             """steps: [(name, cmd, payload)] back to back on the side's lane, each only after the previous one was ACKed ok."""
             s = sides[side]
             pf = s["pf"]
@@ -116,6 +119,8 @@ class NiftyDiChurn(IndiaSelfClosing):
                     ok = bool(getattr(r, "ok", False))
                     print(f"{STRATEGY}: {side} PF {pf} {name} {'ok' if ok else 'FAILED: ' + str(getattr(r, 'status', r))}")
                     if not ok:
+                        if after_fail:
+                            after_fail()
                         return r
                 if after_ok:
                     after_ok()
@@ -146,28 +151,57 @@ class NiftyDiChurn(IndiaSelfClosing):
             run_steps(side, f"{side} on", [("subscribe", "subscribe", body), ("pause", "pause_unpause", PAUSE),
                                            ("apply", "apply", body), ("unpause", "pause_unpause", UNPAUSE)])
 
+        def schedule_unsub(side):
+            """WINDING and flat (E = X): unsubscribe UNSUB_AFTER_S from now, once."""
+            s = sides[side]
+            if s["state"] == "WINDING" and s["unsub_timer"] is None and s["flat"]:
+                print(f"{STRATEGY}: {side} side PF {s['pf']} is flat ({s['actpos']}): unsubscribing in {UNSUB_AFTER_S:g}s")
+                s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, side)
+
         def wind_down(side, why, pause):
-            """ACTIVE -> WINDING: it is unsubscribed once strategy_events shows it flat (E = X)."""
+            """ACTIVE -> WINDING, unsubscribed once it shows flat (E = X).
+            pause=True (the other side was switched on): ACTIVE -> PAUSING, and only once the Pause is ACKed ok -> WINDING; E = X counts
+            from then on (if its last row is already flat, the unsubscribe is scheduled straight away)."""
             s = sides[side]
             if s["state"] != "ACTIVE":
                 return
-            s.update(state="WINDING", why=why)
-            print(f"{STRATEGY}: {side} side PF {s['pf']} winding down ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
-            if pause:
-                run_steps(side, f"{side} pause", [("pause", "pause_unpause", PAUSE)])
+            if not pause:
+                s.update(state="WINDING", why=why)
+                print(f"{STRATEGY}: {side} side PF {s['pf']} done ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
+                return
+            s.update(state="PAUSING", why=why)
+            print(f"{STRATEGY}: {side} side PF {s['pf']} pausing ({why})")
+
+            def paused():
+                with lock:
+                    if s["state"] != "PAUSING":
+                        return
+                    s["state"] = "WINDING"
+                    print(f"{STRATEGY}: {side} side PF {s['pf']} paused; unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
+                    schedule_unsub(side)
+
+            def not_paused():
+                print(f"{STRATEGY}: {side} side PF {s['pf']} pause FAILED -- it may still be churning; check it on the console")
+            run_steps(side, f"{side} pause", [("pause", "pause_unpause", PAUSE)], after_ok=paused, after_fail=not_paused)
 
         def unsubscribe(side):
             s = sides[side]
             with lock:
                 if s["state"] != "WINDING" or not self.alive():
+                    s["unsub_timer"] = None
                     return
                 token = s["token"]
 
             def done():
                 with lock:
-                    s.update(state="IDLE", token=None, first_fill=None, unsub_timer=None, why="")
+                    s.update(state="IDLE", token=None, first_fill=None, unsub_timer=None, why="", flat=False, actpos="")
                 print(f"{STRATEGY}: {side} side PF {s['pf']} unsubscribed -- IDLE")
-            run_steps(side, f"{side} unsub", [("unsubscribe", "unsubscribe", payload(token))], after_ok=done)
+
+            def failed():
+                with lock:
+                    s["unsub_timer"] = None                       # tried again on its next flat row
+                print(f"{STRATEGY}: {side} side PF {s['pf']} unsubscribe FAILED -- tried again on its next E = X row")
+            run_steps(side, f"{side} unsub", [("unsubscribe", "unsubscribe", payload(token))], after_ok=done, after_fail=failed)
 
         def on_signal(di):
             want = "PE" if di >= DI_HIGH else "CE" if di <= -DI_HIGH else None
@@ -210,10 +244,10 @@ class NiftyDiChurn(IndiaSelfClosing):
         import re
         ACTPOS = re.compile(r"actpos=O\[(-?\d+)\]\s*E\[(\d+)\]\s*X\[(\d+)\]", re.I)
 
-        def flat(text):
-            """actpos=O[0] E[6] X[6]: entries == exits (and nothing open) -> the position is flat ("E = X")."""
+        def actpos(text):
+            """actpos=O[0] E[6] X[6] -> (open, entries, exits), or None when the row has no actpos."""
             g = ACTPOS.search(text)
-            return bool(g) and int(g.group(1)) == 0 and int(g.group(2)) == int(g.group(3))
+            return (int(g.group(1)), int(g.group(2)), int(g.group(3))) if g else None
 
         def on_event(update, is_replay):
             for kind in ("added", "modified"):
@@ -226,16 +260,23 @@ class NiftyDiChurn(IndiaSelfClosing):
                     side = side_of_wire(wire_pf)
                     if side is None:
                         continue
-                    low = str(text).lower()
+                    text = str(text)
+                    low = text.lower()
+                    pos = actpos(text)
                     with lock:
                         s = sides[side]
+                        if s["state"] == "IDLE":
+                            continue
+                        if pos is not None:
+                            o, e, x = pos
+                            s["flat"], s["actpos"] = (o == 0 and e == x), f"O[{o}] E[{e}] X[{x}]"
                         if s["state"] == "ACTIVE":
                             hit = next((h for h in HIT_MARKERS if h in low), None)
                             if hit:
                                 wind_down(side, hit, pause=False)
-                        if s["state"] == "WINDING" and s["unsub_timer"] is None and flat(str(text)):
-                            print(f"{STRATEGY}: {side} side PF {s['pf']} is flat (E = X): unsubscribing in {UNSUB_AFTER_S:g}s")
-                            s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, side)
+                            elif pos is not None and s["flat"] and pos[1] >= MAXQTY:
+                                wind_down(side, f"E = X = maxqty {MAXQTY}", pause=False)
+                        schedule_unsub(side)                       # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
 
         # ---- orders_trade: the first fill sets the target and the stoploss ----------------------------------------------------
         def on_trade(update, is_replay):
