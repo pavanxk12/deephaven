@@ -18,7 +18,7 @@
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
 #       ACTIVE  -> the other side is switched on: Pause                                                 -> WINDING
-#       WINDING -> strategy_events shows EXIT_MARKER (e=x) -> unsubscribe UNSUB_AFTER_S later           -> IDLE
+#       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
 # Start: algo_start("nifty_churning_adaptive"). Then algo_status / algo_exit / algo_stop("nifty_di_churn"),
 # or nifty_di_status() / nifty_di_exit_all() / nifty_di_stop(). EXIT_AT squares up and unsubscribes both sides.
@@ -50,9 +50,8 @@ class NiftyDiChurn(IndiaSelfClosing):
         MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
         TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
         SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET
-        UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after EXIT_MARKER
+        UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
         HIT_MARKERS = [str(m).lower() for m in P["HIT_MARKERS"]]
-        EXIT_MARKER = str(P["EXIT_MARKER"]).lower()
         CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
         self.use(locals())
@@ -148,12 +147,12 @@ class NiftyDiChurn(IndiaSelfClosing):
                                            ("apply", "apply", body), ("unpause", "pause_unpause", UNPAUSE)])
 
         def wind_down(side, why, pause):
-            """ACTIVE -> WINDING: it is unsubscribed once strategy_events shows EXIT_MARKER for it."""
+            """ACTIVE -> WINDING: it is unsubscribed once strategy_events shows it flat (E = X)."""
             s = sides[side]
             if s["state"] != "ACTIVE":
                 return
             s.update(state="WINDING", why=why)
-            print(f"{STRATEGY}: {side} side PF {s['pf']} winding down ({why}); unsubscribe {UNSUB_AFTER_S:g}s after '{EXIT_MARKER}'")
+            print(f"{STRATEGY}: {side} side PF {s['pf']} winding down ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
             if pause:
                 run_steps(side, f"{side} pause", [("pause", "pause_unpause", PAUSE)])
 
@@ -200,13 +199,21 @@ class NiftyDiChurn(IndiaSelfClosing):
                 last["di"] = di
                 on_signal(di)
 
-        # ---- strategy_events: the hits and e=x --------------------------------------------------------------------------
+        # ---- strategy_events: the hits and E = X --------------------------------------------------------------------------
         def side_of_wire(wire_pf):
             pf = int(wire_pf) - USER * PF_PER_USER
             for side, s in sides.items():
                 if s["pf"] == pf:
                     return side
             return None
+
+        import re
+        ACTPOS = re.compile(r"actpos=O\[(-?\d+)\]\s*E\[(\d+)\]\s*X\[(\d+)\]", re.I)
+
+        def flat(text):
+            """actpos=O[0] E[6] X[6]: entries == exits (and nothing open) -> the position is flat ("E = X")."""
+            g = ACTPOS.search(text)
+            return bool(g) and int(g.group(1)) == 0 and int(g.group(2)) == int(g.group(3))
 
         def on_event(update, is_replay):
             for kind in ("added", "modified"):
@@ -226,8 +233,8 @@ class NiftyDiChurn(IndiaSelfClosing):
                             hit = next((h for h in HIT_MARKERS if h in low), None)
                             if hit:
                                 wind_down(side, hit, pause=False)
-                        if s["state"] == "WINDING" and EXIT_MARKER in low and s["unsub_timer"] is None:
-                            print(f"{STRATEGY}: {side} side PF {s['pf']} shows '{EXIT_MARKER}': unsubscribing in {UNSUB_AFTER_S:g}s")
+                        if s["state"] == "WINDING" and s["unsub_timer"] is None and flat(str(text)):
+                            print(f"{STRATEGY}: {side} side PF {s['pf']} is flat (E = X): unsubscribing in {UNSUB_AFTER_S:g}s")
                             s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, side)
 
         # ---- orders_trade: the first fill sets the target and the stoploss ----------------------------------------------------
