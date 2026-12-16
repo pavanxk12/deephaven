@@ -7,7 +7,7 @@
 #       otherwise      -> nothing
 #   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT both sides are squared up and unsubscribed.
 #   That side is switched on only if it is IDLE (unsubscribed). Already running, or still winding down: nothing.
-#   If the OTHER side is running it is PAUSED first: only one side churns at a time.
+#   If the OTHER side is running it is SQUARED UP first: only one side churns at a time.
 #
 #   Two portfolios, always the same numbers: one for the PE side, one for the CE side. A side is unsubscribed when it is done, so the
 #   next time it starts it can subscribe whatever option the price rule picks then.
@@ -18,7 +18,7 @@
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
 #       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
-#       ACTIVE  -> the other side is switched on: Pause -> PAUSING; the Pause ACKed ok                    -> WINDING
+#       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
 #       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
 # Start: algo_start("nifty_churning_adaptive"). Then algo_status / algo_exit / algo_stop("nifty_di_churn"),
@@ -90,7 +90,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
         sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None,
-                     "flat": False, "actpos": ""}                  # from its latest strategy_events actpos row
+                     "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
                  for s in ("PE", "CE")}
         MAXQTY = int(CHURN["maxqty"])
         last = {"di": None, "minute": None}
@@ -158,31 +158,42 @@ class NiftyDiChurn(IndiaSelfClosing):
                 print(f"{STRATEGY}: {side} side PF {s['pf']} is flat ({s['actpos']}): unsubscribing in {UNSUB_AFTER_S:g}s")
                 s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, side)
 
-        def wind_down(side, why, pause):
+        SQUAREUP_WAIT_S = 30           # after a switch's squareup: no fresh actpos row by then and the last one was flat -> unsubscribe anyway
+
+        def wind_down(side, why, squareup):
             """ACTIVE -> WINDING, unsubscribed once it shows flat (E = X).
-            pause=True (the other side was switched on): ACTIVE -> PAUSING, and only once the Pause is ACKed ok -> WINDING; E = X counts
-            from then on (if its last row is already flat, the unsubscribe is scheduled straight away)."""
+            squareup=True (the other side was switched on): ACTIVE -> SQUARING, a squareup is sent, and only once it is ACKed ok -> WINDING.
+            Only an actpos row that arrives AFTER the ACK counts; if none comes within SQUAREUP_WAIT_S (the side was already flat, so the
+            engine has nothing new to say) and its last row was flat, it is unsubscribed anyway."""
             s = sides[side]
             if s["state"] != "ACTIVE":
                 return
-            if not pause:
+            if not squareup:
                 s.update(state="WINDING", why=why)
                 print(f"{STRATEGY}: {side} side PF {s['pf']} done ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
                 return
-            s.update(state="PAUSING", why=why)
-            print(f"{STRATEGY}: {side} side PF {s['pf']} pausing ({why})")
+            s.update(state="SQUARING", why=why)
+            print(f"{STRATEGY}: {side} side PF {s['pf']} squareup ({why})")
 
-            def paused():
+            def squared():
                 with lock:
-                    if s["state"] != "PAUSING":
+                    if s["state"] != "SQUARING":
                         return
-                    s["state"] = "WINDING"
-                    print(f"{STRATEGY}: {side} side PF {s['pf']} paused; unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
-                    schedule_unsub(side)
+                    was_flat, seen = s["flat"], s["rows"]
+                    s.update(state="WINDING", flat=False)                  # only a row after the squareup counts
+                    print(f"{STRATEGY}: {side} side PF {s['pf']} squared up; unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
 
-            def not_paused():
-                print(f"{STRATEGY}: {side} side PF {s['pf']} pause FAILED -- it may still be churning; check it on the console")
-            run_steps(side, f"{side} pause", [("pause", "pause_unpause", PAUSE)], after_ok=paused, after_fail=not_paused)
+                def no_news():
+                    with lock:
+                        if s["state"] == "WINDING" and s["unsub_timer"] is None and s["rows"] == seen and was_flat:
+                            s["flat"] = True
+                            print(f"{STRATEGY}: {side} side PF {s['pf']}: no new actpos row in {SQUAREUP_WAIT_S}s and it was flat")
+                            schedule_unsub(side)
+                self.later(SQUAREUP_WAIT_S, no_news)
+
+            def not_squared():
+                print(f"{STRATEGY}: {side} side PF {s['pf']} squareup FAILED -- it may still be churning; check it on the console")
+            run_steps(side, f"{side} squareup", [("squareup", "squareup", None)], after_ok=squared, after_fail=not_squared)
 
         def unsubscribe(side):
             s = sides[side]
@@ -212,7 +223,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                 if sides[want]["state"] != "IDLE":
                     return                                       # running, or still winding down: nothing
                 if sides[other]["state"] == "ACTIVE":
-                    wind_down(other, f"di {di:+.2f} switched to {want}", pause=True)
+                    wind_down(other, f"di {di:+.2f} switched to {want}", squareup=True)
                 activate(want)
 
         # ---- the candles: prices of the chain, and di of the future once a minute ---------------------------------------
@@ -270,12 +281,13 @@ class NiftyDiChurn(IndiaSelfClosing):
                         if pos is not None:
                             o, e, x = pos
                             s["flat"], s["actpos"] = (o == 0 and e == x), f"O[{o}] E[{e}] X[{x}]"
+                            s["rows"] += 1
                         if s["state"] == "ACTIVE":
                             hit = next((h for h in HIT_MARKERS if h in low), None)
                             if hit:
-                                wind_down(side, hit, pause=False)
+                                wind_down(side, hit, squareup=False)
                             elif pos is not None and s["flat"] and pos[1] >= MAXQTY:
-                                wind_down(side, f"E = X = maxqty {MAXQTY}", pause=False)
+                                wind_down(side, f"E = X = maxqty {MAXQTY}", squareup=False)
                         schedule_unsub(side)                       # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
 
         # ---- orders_trade: the first fill sets the target and the stoploss ----------------------------------------------------
