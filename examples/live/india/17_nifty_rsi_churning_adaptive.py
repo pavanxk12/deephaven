@@ -6,8 +6,8 @@
 #       di <= -DI_HIGH -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
 #       otherwise      -> nothing (an arm stays)
 #     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
-#     An arm waits at most ARM_MAX_BARS bars after the arming bar; no trigger by then -> forgotten.
-#   TRIGGER: the armed option's own candle di <= OPT_DI_MAX (its candle of the arming minute or later)
+#     An arm waits at most ARM_MAX_BARS bars after the arming bar (only while its side still winds down); then forgotten.
+#   TRIGGER: right away, once the armed side is IDLE (no option-di gate)
 #       -> the other side, if running, is SQUARED UP, and this side is switched on. Only one side churns at a time.
 #   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT both sides are squared up and unsubscribed.
 #
@@ -51,7 +51,6 @@ class NiftyDiChurn(IndiaSelfClosing):
         UNDERLYING = str(P["UNDERLYING"]).upper()
         DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: PE side; di <= -DI_HIGH: CE side
         MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
-        OPT_DI_MAX = float(P["OPT_DI_MAX"])              # ... and its own latest candle di <= this, else not switched on
         ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
         TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
         SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET
@@ -219,7 +218,7 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         # ARM and TRIGGER:
         #   the future's di ARMS a side: the option is picked then (>= MIN_PREMIUM, closest) and remembered.
-        #   that option's own candle di <= OPT_DI_MAX (its candle of the arming minute or later) TRIGGERS it: only then is the other side
+        #   it TRIGGERS right away once this side is IDLE (no option-di gate): only then is the other side
         #   squared up and this side switched on. A future di for the OTHER side replaces the arm (the old one is forgotten).
         armed = {"side": None, "token": None, "px": None, "since": None, "fut_di": None}
 
@@ -233,7 +232,7 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         def on_signal(di, minute):
             """The future's di: arm (or re-arm) a side."""
-            want = "PE" if di >= DI_HIGH else "CE" if di <= -DI_HIGH else None
+            want = "CE" if di >= DI_HIGH else "PE" if di <= -DI_HIGH else None
             if want is None or not may_trade():
                 return
             with lock:
@@ -249,7 +248,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                     return
                 armed.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
                 print(f"{STRATEGY}: {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}; "
-                      f"triggers when its di <= {OPT_DI_MAX:g}")
+                      f"triggers once {want} is idle")
 
         def check_trigger():
             """The armed option's own di: trigger (square up the other side, switch this side on)."""
@@ -259,16 +258,12 @@ class NiftyDiChurn(IndiaSelfClosing):
                 side, token = armed["side"], armed["token"]
                 if side is None:
                     return
-                seen = opt_min.get(token)
-                odi = opt_di.get(token)
-                if (seen is None or seen < armed["since"] or seen > armed["since"] + ARM_MAX_BARS * BAR_NS
-                        or odi is None or odi > OPT_DI_MAX):
-                    return                                       # no candle of it since the arm, or its di does not agree yet
+                odi = opt_di.get(token)                          # shown only: the option's di no longer gates the trigger
                 if sides[side]["state"] != "IDLE":
                     return                                       # still winding down from before: stays armed
                 other = "CE" if side == "PE" else "PE"
                 px = ltp.get(token, armed["px"])
-                print(f"{STRATEGY}: {side} TRIGGERED -- {m.symbol_of.get(token, token)} di {odi:+.2f} (armed by future di {armed['fut_di']:+.2f})")
+                print(f"{STRATEGY}: {side} TRIGGERED -- {m.symbol_of.get(token, token)} di {'-' if odi is None else format(odi, '+.2f')} (armed by future di {armed['fut_di']:+.2f})")
                 disarm()
                 if sides[other]["state"] == "ACTIVE":
                     wind_down(other, f"{side} triggered", squareup=True)
@@ -295,7 +290,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                 last["di"] = di
                 with lock:                                       # a future bar past the arm's last bar: the arm is forgotten
                     if armed["side"] is not None and fut_min > armed["since"] + ARM_MAX_BARS * BAR_NS:
-                        disarm(f"its option did not agree within {ARM_MAX_BARS} bars")
+                        disarm(f"its side was not idle within {ARM_MAX_BARS} bars")
                 on_signal(di, fut_min)                           # arm first ...
             check_trigger()                                      # ... then the armed option's di (this batch may carry its candle)
 
@@ -416,7 +411,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                 t = armed["token"]
                 odi = opt_di.get(t)
                 print(f"   ARMED {armed['side']}: {m.symbol_of.get(t, t)} (picked at {armed['px']:g}, future di {armed['fut_di']:+.2f}), "
-                      f"its di now {'-' if odi is None else format(odi, '+.2f')}, triggers at <= {OPT_DI_MAX:g}")
+                      f"its di now {'-' if odi is None else format(odi, '+.2f')}, waits for {armed['side']} to be idle")
             else:
                 print("   not armed")
             for side, s in sides.items():
