@@ -4,6 +4,11 @@
 #   ARM, every minute (a new candle of the future):
 #       di >= DI_HIGH  -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
 #       di <= -DI_HIGH -> arm the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
+#       (with MAX_PREMIUM: the one priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle)
+#
+#   PRICE-BAND SERIES: the same class runs once per band, each from its own params.ini section, with its own two portfolios and
+#   its own churn values: [nifty_di_band_100] (100-150), [nifty_di_band_150], [nifty_di_band_200], [nifty_di_band_250] (250-300).
+#   This file starts all of them (BANDS at the bottom); algo_stop("nifty_di_band_200") etc. stops one.
 #       otherwise      -> nothing (an arm stays)
 #     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
 #     An arm waits at most ARM_MAX_BARS bars after the arming bar (only while its side still winds down); then forgotten.
@@ -16,8 +21,7 @@
 #
 #   A side's life:
 #       IDLE    -> subscribe (T1 = the option) -> Pause -> apply CHURN -> UnPause                       -> ACTIVE
-#       ACTIVE  -> first fill on orders_trade: Pause -> apply target = fill + TGT_OFFSET,
-#                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
+#       ACTIVE  -> first fill on orders_trade: Pause -> apply stoploss = fill - SL_OFFSET -> UnPause     (still ACTIVE; no target price)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
 #       ACTIVE  -> actpos=O[0] E[n] X[n] with E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
 #       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause            (still ACTIVE)
@@ -25,8 +29,8 @@
 #       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
 #       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
-# Start: algo_start("nifty_churning_jqty"). Then algo_status / algo_exit / algo_stop("nifty_di_churn2"),
-# or nifty_di2_status() / nifty_di2_exit_all() / nifty_di2_stop(). EXIT_AT squares up and unsubscribes both sides.
+# Start: running this file starts every band; one band: algo_start("nifty_di_band_250"). Then algo_status / algo_stop("nifty_di_band_250"),
+# or nifty_di_250_status() / nifty_di_250_exit_all() / nifty_di_250_stop() (per band). EXIT_AT squares up and unsubscribes both sides.
 
 from algo.strategies import IndiaSelfClosing, strategy
 
@@ -52,16 +56,17 @@ class NiftyDiChurn(IndiaSelfClosing):
         PF_START = int(P["PF_START"])
         UNDERLYING = str(P["UNDERLYING"]).upper()
         DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: CE side; di <= -DI_HIGH: PE side
-        MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it
+        MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it ...
+        MAX_PREMIUM = float(P["MAX_PREMIUM"]) if P.get("MAX_PREMIUM") else None   # ... or, with a band, < this and closest to the band's middle
+        PREMIUM = f">= {MIN_PREMIUM:g}" if MAX_PREMIUM is None else f"{MIN_PREMIUM:g}-{MAX_PREMIUM:g}"
         ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
-        TGT_OFFSET = float(P["TGT_OFFSET"])              # target   = first fill + TGT_OFFSET
-        SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET
+        SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET   (0 = no stoploss price)
         UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
         HIT_MARKERS = [str(m).lower() for m in P["HIT_MARKERS"]]
         CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
         JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E >= maxqty/2 - 1: apply jqty1 = this
-        M2M_TRAIL_AT = float(P["M2M_TRAIL_AT"])          # the side's curpnl (strategy_events) reaches this ...
+        M2M_TRAIL_AT = float(P["M2M_TRAIL_AT"])          # the side's curpnl (strategy_events) reaches this ... (0 = no trailing)
         MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])   # ... then apply maxloss = this (once per run of a side)
         self.use(locals())
 
@@ -92,7 +97,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         _, CE_TOKENS = chain("CE")
         WANTED = set(PE_TOKENS) | set(CE_TOKENS) | {FUTURE}
         print(f"{STRATEGY}: {UNDERLYING} future {FUTURE}, expiry {pd.Timestamp(EXPIRY):%Y-%m-%d}: {len(PE_TOKENS)} PE / {len(CE_TOKENS)} CE, "
-              f"user {USER}, di +-{DI_HIGH:g}, premium >= {MIN_PREMIUM:g}")
+              f"user {USER}, di +-{DI_HIGH:g}, premium {PREMIUM}")
 
         # ---- state ---------------------------------------------------------------------------------------------------------
         lock = threading.RLock()
@@ -140,11 +145,16 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         # ---- choosing the option -------------------------------------------------------------------------------------------
         def pick(side):
-            """The option of that side with last price >= MIN_PREMIUM, closest to it. None if no price qualifies yet."""
+            """The option of that side to churn. No MAX_PREMIUM: last price >= MIN_PREMIUM, the closest to it.
+            With MAX_PREMIUM (a price band): MIN_PREMIUM <= price < MAX_PREMIUM, the closest to the band's middle.
+            None if no price qualifies yet."""
+            aim = MIN_PREMIUM if MAX_PREMIUM is None else (MIN_PREMIUM + MAX_PREMIUM) / 2
             best = None
             for t in (PE_TOKENS if side == "PE" else CE_TOKENS):
                 px = ltp.get(t)
-                if px is not None and px >= MIN_PREMIUM and (best is None or px < best[1]):
+                if px is None or px < MIN_PREMIUM or (MAX_PREMIUM is not None and px >= MAX_PREMIUM):
+                    continue
+                if best is None or abs(px - aim) < abs(best[1] - aim):
                     best = (t, px)
             return best
 
@@ -222,7 +232,7 @@ class NiftyDiChurn(IndiaSelfClosing):
             run_steps(side, f"{side} unsub", [("unsubscribe", "unsubscribe", payload(token))], after_ok=done, after_fail=failed)
 
         # ARM and TRIGGER:
-        #   the future's di ARMS a side: the option is picked then (>= MIN_PREMIUM, closest) and remembered.
+        #   the future's di ARMS a side: the option is picked then (see pick: >= MIN_PREMIUM, or inside the band) and remembered.
         #   it TRIGGERS right away once this side is IDLE (no option-di gate): only then is the other side
         #   squared up and this side switched on. A future di for the OTHER side replaces the arm (the old one is forgotten).
         armed = {"side": None, "token": None, "px": None, "since": None, "fut_di": None}
@@ -249,7 +259,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                     return                                       # this side is running or winding down: nothing to arm
                 got = pick(want)
                 if got is None:
-                    print(f"{STRATEGY}: {want} side: future di {di:+.2f} but no option at >= {MIN_PREMIUM:g} has a price yet")
+                    print(f"{STRATEGY}: {want} side: future di {di:+.2f} but no option at {PREMIUM} has a price yet")
                     return
                 armed.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
                 print(f"{STRATEGY}: {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}; "
@@ -378,7 +388,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                             elif pos is not None and pos[1] >= HALF and not s["bumped"]:          # E reached it, flat or not
                                 bump_jqty1(side)
                             pnl = curpnl(text)
-                            if s["state"] == "ACTIVE" and pnl is not None and pnl >= M2M_TRAIL_AT and not s["trailed"]:
+                            if s["state"] == "ACTIVE" and pnl is not None and M2M_TRAIL_AT > 0 and pnl >= M2M_TRAIL_AT and not s["trailed"]:
                                 trail_maxloss(side, pnl)
                         schedule_unsub(side)                       # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
 
@@ -400,11 +410,11 @@ class NiftyDiChurn(IndiaSelfClosing):
                     div = m.divisor_of.get(int(tok)) or app.market.price_div
                     fill = round(float(price) / div, 2)
                     s["first_fill"] = fill
-                    tgt, sl = round(fill + TGT_OFFSET, 2), round(fill - SL_OFFSET, 2)
-                    s["tgtsl"] = dict(s["tgtsl"], target=tgt, stoploss=sl)          # keeps a jqty1 / maxloss already changed
-                    print(f"{STRATEGY}: {side} PF {s['pf']} first fill {fill:g} -> target {tgt:g}, stoploss {sl:g}")
-                    run_steps(side, f"{side} tgt/sl", [("pause", "pause_unpause", PAUSE),
-                                                       ("apply tgt/sl", "apply", payload(s["token"], **s["tgtsl"])),
+                    sl = round(fill - SL_OFFSET, 2) if SL_OFFSET > 0 else 0.0       # 0 = no stoploss price
+                    s["tgtsl"] = dict(s["tgtsl"], stoploss=sl)                      # keeps a jqty1 / maxloss already changed; no target price
+                    print(f"{STRATEGY}: {side} PF {s['pf']} first fill {fill:g} -> stoploss {sl:g}")
+                    run_steps(side, f"{side} sl", [("pause", "pause_unpause", PAUSE),
+                                                       ("apply sl", "apply", payload(s["token"], **s["tgtsl"])),
                                                        ("unpause", "pause_unpause", UNPAUSE)])
 
         # ---- start ------------------------------------------------------------------------------------------------------
@@ -463,9 +473,16 @@ class NiftyDiChurn(IndiaSelfClosing):
                       f"  first fill {s['first_fill'] if s['first_fill'] is not None else '-'}  {s['why']}")
 
         self.bind(positions=positions, leave=leave, release_all=release_all, report=report, label=lambda side: f"{side} side",
-                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g}, premium >= {MIN_PREMIUM:g}, user {USER}",
+                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g}, premium {PREMIUM}, user {USER}",
                   portfolios=lambda: [{"position": f"{side} side", "pf": s["pf"], "state": s["state"], "token": s["token"],
                                        "first_fill": s["first_fill"]} for side, s in sides.items()])
 
 
-algo_start("nifty_churning_jqty")
+
+# ---- the price-band series: one copy of the class per band, each reading [nifty_di_band_<low>] --------------------------------------
+BANDS = (100, 150, 200, 250)
+for _lo in BANDS:
+    strategy(f"nifty_di_band_{_lo}", market="india")(
+        type(f"NiftyDiBand{_lo}", (NiftyDiChurn,), {"EXPORT": f"nifty_di_{_lo}"}))     # nifty_di_100_status() ...
+for _lo in BANDS:
+    algo_start(f"nifty_di_band_{_lo}")
