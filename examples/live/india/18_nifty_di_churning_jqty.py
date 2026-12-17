@@ -19,7 +19,7 @@
 #       ACTIVE  -> first fill on orders_trade: Pause -> apply target = fill + TGT_OFFSET,
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
-#       ACTIVE  -> actpos=O[0] E[n] X[n] with n >= maxqty/2 - 1 (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
+#       ACTIVE  -> actpos=O[0] E[n] X[n] with E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
 #       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause            (still ACTIVE)
 #       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
 #       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
@@ -60,7 +60,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         HIT_MARKERS = [str(m).lower() for m in P["HIT_MARKERS"]]
         CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
-        JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E = X = maxqty/2 - 1: apply jqty1 = this
+        JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E >= maxqty/2 - 1: apply jqty1 = this
         M2M_TRAIL_AT = float(P["M2M_TRAIL_AT"])          # the side's curpnl (strategy_events) reaches this ...
         MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])   # ... then apply maxloss = this (once per run of a side)
         self.use(locals())
@@ -310,7 +310,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         HALF = MAXQTY // 2 - 1                           # E = X = maxqty/2 - 1 (3 of 8) switches jqty1
 
         def bump_jqty1(side):
-            """E = X = maxqty/2 - 1 (just before half the quantity churned, flat): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause, once per side's run.
+            """E >= maxqty/2 - 1 (entries only, flat or not): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause, once per side's run.
             The apply keeps the target / stoploss already set from the first fill."""
             s = sides[side]
             s["bumped"] = True
@@ -375,7 +375,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                                 wind_down(side, hit, squareup=False)
                             elif pos is not None and s["flat"] and pos[1] >= MAXQTY:
                                 wind_down(side, f"E = X = maxqty {MAXQTY}", squareup=False)
-                            elif pos is not None and s["flat"] and pos[1] >= HALF and not s["bumped"]:
+                            elif pos is not None and pos[1] >= HALF and not s["bumped"]:          # E reached it, flat or not
                                 bump_jqty1(side)
                             pnl = curpnl(text)
                             if s["state"] == "ACTIVE" and pnl is not None and pnl >= M2M_TRAIL_AT and not s["trailed"]:
