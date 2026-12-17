@@ -19,7 +19,7 @@
 #       ACTIVE  -> first fill on orders_trade: Pause -> apply target = fill + TGT_OFFSET,
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
-#       ACTIVE  -> actpos=O[0] E[n] X[n] with n >= maxqty/2 (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
+#       ACTIVE  -> actpos=O[0] E[n] X[n] with n >= maxqty/2 - 1 (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
 #       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
 #       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
 #       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
@@ -59,7 +59,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         HIT_MARKERS = [str(m).lower() for m in P["HIT_MARKERS"]]
         CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
-        JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E = X = maxqty/2: apply jqty1 = this
+        JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E = X = maxqty/2 - 1: apply jqty1 = this
         self.use(locals())
 
         app = current()
@@ -304,16 +304,16 @@ class NiftyDiChurn(IndiaSelfClosing):
                     return side
             return None
 
-        HALF = MAXQTY // 2
+        HALF = MAXQTY // 2 - 1                           # E = X = maxqty/2 - 1 (3 of 8) switches jqty1
 
         def bump_jqty1(side):
-            """E = X = maxqty/2 (half the quantity churned, flat): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause, once per side's run.
+            """E = X = maxqty/2 - 1 (just before half the quantity churned, flat): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause, once per side's run.
             The apply keeps the target / stoploss already set from the first fill."""
             s = sides[side]
             s["bumped"] = True
             extra = dict(s["tgtsl"], jqty1=JQTY1_AFTER_HALF)
             s["tgtsl"] = extra
-            print(f"{STRATEGY}: {side} PF {s['pf']} at {s['actpos']} (half of maxqty {MAXQTY}): jqty1 -> {JQTY1_AFTER_HALF}")
+            print(f"{STRATEGY}: {side} PF {s['pf']} at {s['actpos']} (maxqty/2 - 1 of {MAXQTY}): jqty1 -> {JQTY1_AFTER_HALF}")
             run_steps(side, f"{side} jqty1", [("pause", "pause_unpause", PAUSE),
                                               (f"apply jqty1={JQTY1_AFTER_HALF}", "apply", payload(s["token"], **extra)),
                                               ("unpause", "pause_unpause", UNPAUSE)])
