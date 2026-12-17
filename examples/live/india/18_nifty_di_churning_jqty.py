@@ -20,6 +20,7 @@
 #                                               stoploss = fill - SL_OFFSET -> UnPause                  (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
 #       ACTIVE  -> actpos=O[0] E[n] X[n] with n >= maxqty/2 - 1 (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
+#       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause            (still ACTIVE)
 #       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
 #       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
 #       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
@@ -60,6 +61,8 @@ class NiftyDiChurn(IndiaSelfClosing):
         CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
         JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E = X = maxqty/2 - 1: apply jqty1 = this
+        M2M_TRAIL_AT = float(P["M2M_TRAIL_AT"])          # the side's curpnl (strategy_events) reaches this ...
+        MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])   # ... then apply maxloss = this (once per run of a side)
         self.use(locals())
 
         app = current()
@@ -97,7 +100,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         opt_di = {}                                       # option token -> its latest 1-minute candle di
         opt_min = {}                                      # option token -> the minute (ns) of that candle
         BAR_NS = int(app.shared.get("candle_seconds", 60)) * 1_000_000_000      # one candle bar, in ns
-        sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None, "tgtsl": {}, "bumped": False,
+        sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None, "tgtsl": {}, "bumped": False, "trailed": False,
                      "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
                  for s in ("PE", "CE")}
         MAXQTY = int(CHURN["maxqty"])
@@ -149,7 +152,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         def activate(side, got):
             s = sides[side]
             token, px = got
-            s.update(state="ACTIVE", token=token, first_fill=None, why="", tgtsl={}, bumped=False)
+            s.update(state="ACTIVE", token=token, first_fill=None, why="", tgtsl={}, bumped=False, trailed=False)
             print(f"{STRATEGY}: {side} side ON -- PF {s['pf']} token {token} ({m.symbol_of.get(token, token)}) at {px:g}")
             body = payload(token)
             run_steps(side, f"{side} on", [("subscribe", "subscribe", body), ("pause", "pause_unpause", PAUSE),
@@ -318,8 +321,26 @@ class NiftyDiChurn(IndiaSelfClosing):
                                               (f"apply jqty1={JQTY1_AFTER_HALF}", "apply", payload(s["token"], **extra)),
                                               ("unpause", "pause_unpause", UNPAUSE)])
 
+        def trail_maxloss(side, pnl):
+            """The side's curpnl reached M2M_TRAIL_AT: Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause, once per side's run.
+            The apply keeps the target / stoploss / jqty1 already set."""
+            s = sides[side]
+            s["trailed"] = True
+            extra = dict(s["tgtsl"], maxloss=MAXLOSS_AFTER_TRAIL)
+            s["tgtsl"] = extra
+            print(f"{STRATEGY}: {side} PF {s['pf']} curpnl {pnl:g} >= {M2M_TRAIL_AT:g}: maxloss -> {MAXLOSS_AFTER_TRAIL:g}")
+            run_steps(side, f"{side} trail", [("pause", "pause_unpause", PAUSE),
+                                              (f"apply maxloss={MAXLOSS_AFTER_TRAIL:g}", "apply", payload(s["token"], **extra)),
+                                              ("unpause", "pause_unpause", UNPAUSE)])
+
         import re
         ACTPOS = re.compile(r"actpos=O\[(-?\d+)\]\s*E\[(\d+)\]\s*X\[(\d+)\]", re.I)
+        CURPNL = re.compile(r"curpnl=(-?\d+(?:\.\d+)?)", re.I)
+
+        def curpnl(text):
+            """curpnl=325 -> 325.0 (the engine's M2M of the portfolio, rupees), or None when the row has none."""
+            g = CURPNL.search(text)
+            return float(g.group(1)) if g else None
 
         def actpos(text):
             """actpos=O[0] E[6] X[6] -> (open, entries, exits), or None when the row has no actpos."""
@@ -356,6 +377,9 @@ class NiftyDiChurn(IndiaSelfClosing):
                                 wind_down(side, f"E = X = maxqty {MAXQTY}", squareup=False)
                             elif pos is not None and s["flat"] and pos[1] >= HALF and not s["bumped"]:
                                 bump_jqty1(side)
+                            pnl = curpnl(text)
+                            if s["state"] == "ACTIVE" and pnl is not None and pnl >= M2M_TRAIL_AT and not s["trailed"]:
+                                trail_maxloss(side, pnl)
                         schedule_unsub(side)                       # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
 
         # ---- orders_trade: the first fill sets the target and the stoploss ----------------------------------------------------
@@ -377,9 +401,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                     fill = round(float(price) / div, 2)
                     s["first_fill"] = fill
                     tgt, sl = round(fill + TGT_OFFSET, 2), round(fill - SL_OFFSET, 2)
-                    s["tgtsl"] = {"target": tgt, "stoploss": sl}
-                    if s["bumped"]:
-                        s["tgtsl"]["jqty1"] = JQTY1_AFTER_HALF
+                    s["tgtsl"] = dict(s["tgtsl"], target=tgt, stoploss=sl)          # keeps a jqty1 / maxloss already changed
                     print(f"{STRATEGY}: {side} PF {s['pf']} first fill {fill:g} -> target {tgt:g}, stoploss {sl:g}")
                     run_steps(side, f"{side} tgt/sl", [("pause", "pause_unpause", PAUSE),
                                                        ("apply tgt/sl", "apply", payload(s["token"], **s["tgtsl"])),
