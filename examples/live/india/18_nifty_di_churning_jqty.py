@@ -1,36 +1,31 @@
-# NIFTY DEPTH-IMBALANCE CHURNING -- the engine's Churning module on ONE option at a time, switched by the candles' `di` column of the nearest
-# NIFTY future (the bar's summed 5-level depth imbalance). Every number is in params.ini, section [nifty_churning_jqty].
+# NIFTY DEPTH-IMBALANCE CHURNING, PRICE-BAND SERIES -- ONE strategy that runs the engine's Churning module in every option price band
+# (BANDS) at once, switched by the candles' `di` column of the nearest NIFTY future (the bar's summed 5-level depth imbalance).
+# Every number is in params.ini, section [nifty_churning_jqty].
 #
-#   ARM, every minute (a new candle of the future):
-#       di >= DI_HIGH  -> arm the CE side:  the nearest-expiry CALL whose last price is >= MIN_PREMIUM and closest to it
-#       di <= -DI_HIGH -> arm the PE side:  the nearest-expiry PUT  whose last price is >= MIN_PREMIUM and closest to it
-#       (with MAX_PREMIUM: the one priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle)
+#   BANDS: each band (e.g. "250": premium 250..300) has its own CE side and PE side (two portfolios) and its own churn values
+#   (ival / jval / sval / maxqty / ...). All bands follow the same signal; each band churns ONE option at a time.
 #
-#   PRICE-BAND SERIES: the same class runs once per band, each from its own params.ini section, with its own two portfolios and
-#   its own churn values: [nifty_di_band_100] (100-150), [nifty_di_band_150], [nifty_di_band_200], [nifty_di_band_250] (250-300).
-#   This file starts all of them (BANDS at the bottom); algo_stop("nifty_di_band_200") etc. stops one.
+#   ARM, every minute (a new candle of the future), in every band:
+#       di >= DI_HIGH  -> arm the band's CE side: the nearest-expiry CALL priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle
+#       di <= -DI_HIGH -> arm the band's PE side: the same for the PUT
 #       otherwise      -> nothing (an arm stays)
-#     A future di for the OTHER side replaces the arm; the old one is forgotten. A side that is running or winding down is not armed.
+#     A future di for the OTHER side replaces the arm. A side that is running or winding down is not armed.
 #     An arm waits at most ARM_MAX_BARS bars after the arming bar (only while its side still winds down); then forgotten.
-#   TRIGGER: right away, once the armed side is IDLE (no option-di gate)
-#       -> the other side, if running, is SQUARED UP, and this side is switched on. Only one side churns at a time.
-#   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT both sides are squared up and unsubscribed.
-#
-#   Two portfolios, always the same numbers: one for the PE side, one for the CE side. A side is unsubscribed when it is done, so the
-#   next time it starts it can subscribe whatever option the price rule picks then.
+#   TRIGGER: right away, once the armed side is IDLE -> the band's other side, if running, is SQUARED UP, and this side is switched on.
+#   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT every side is squared up and unsubscribed.
 #
 #   A side's life:
 #       IDLE    -> subscribe (T1 = the option) -> Pause -> apply CHURN -> UnPause                       -> ACTIVE
 #       ACTIVE  -> first fill on orders_trade: Pause -> apply stoploss = fill - SL_OFFSET -> UnPause     (still ACTIVE; no target price)
-#       ACTIVE  -> strategy_events shows one of HIT_MARKERS (sl hit, tgt hit, tgtp hit, slp hit)       -> WINDING
-#       ACTIVE  -> actpos=O[0] E[n] X[n] with E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
-#       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause            (still ACTIVE)
-#       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty (its whole quantity used) -> WINDING
-#       ACTIVE  -> the other side is switched on: squareup -> SQUARING; the squareup ACKed ok             -> WINDING
-#       WINDING -> strategy_events shows it flat: actpos=O[0] E[n] X[n] (entries = exits) -> unsubscribe UNSUB_AFTER_S later -> IDLE
+#       ACTIVE  -> E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
+#       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once; 0 = never): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause (still ACTIVE)
+#       ACTIVE  -> strategy_events shows one of HIT_MARKERS                                               -> WINDING
+#       ACTIVE  -> strategy_events shows actpos=O[0] E[n] X[n] with n >= maxqty                           -> WINDING
+#       ACTIVE  -> the band's other side is switched on: squareup -> SQUARING; the squareup ACKed ok      -> WINDING
+#       WINDING -> strategy_events shows it flat (E = X) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
-# Start: running this file starts every band; one band: algo_start("nifty_di_band_250"). Then algo_status / algo_stop("nifty_di_band_250"),
-# or nifty_di_250_status() / nifty_di_250_exit_all() / nifty_di_250_stop() (per band). EXIT_AT squares up and unsubscribes both sides.
+# Start: running this file (algo_start("nifty_churning_jqty")). Then algo_status / algo_exit / algo_stop("nifty_di_churn2"),
+# or nifty_di2_status() / nifty_di2_exit_all() / nifty_di2_stop(). EXIT_AT squares up and unsubscribes every side.
 
 from algo.strategies import IndiaSelfClosing, strategy
 
@@ -40,6 +35,7 @@ class NiftyDiChurn(IndiaSelfClosing):
     EXPORT = "nifty_di2"
 
     def build(self):
+        import re
         import threading
         from datetime import datetime
 
@@ -55,26 +51,26 @@ class NiftyDiChurn(IndiaSelfClosing):
         STRATEGY = P["STRATEGY"]
         PF_START = int(P["PF_START"])
         UNDERLYING = str(P["UNDERLYING"]).upper()
-        DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: CE side; di <= -DI_HIGH: PE side
-        MIN_PREMIUM = float(P["MIN_PREMIUM"])            # the option: last price >= this, the closest one to it ...
-        MAX_PREMIUM = float(P["MAX_PREMIUM"]) if P.get("MAX_PREMIUM") else None   # ... or, with a band, < this and closest to the band's middle
-        PREMIUM = f">= {MIN_PREMIUM:g}" if MAX_PREMIUM is None else f"{MIN_PREMIUM:g}-{MAX_PREMIUM:g}"
+        DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: CE side; di <= -DI_HIGH: PE side (every band)
         ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
-        SL_OFFSET = float(P["SL_OFFSET"])                # stoploss = first fill - SL_OFFSET   (0 = no stoploss price)
         UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
-        HIT_MARKERS = [str(m).lower() for m in P["HIT_MARKERS"]]
-        CHURN = dict(P["CHURN"])                         # the Churning fields: maxqty, max_unhedge, ranges, ival/jval/sval, jqty1/2, maxprofit, maxloss
-        ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN has it
-        JQTY1_AFTER_HALF = int(P["JQTY1_AFTER_HALF"])    # once actpos shows E >= maxqty/2 - 1: apply jqty1 = this
-        M2M_TRAIL_AT = float(P["M2M_TRAIL_AT"])          # the side's curpnl (strategy_events) reaches this ... (0 = no trailing)
-        MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])   # ... then apply maxloss = this (once per run of a side)
+        HIT_MARKERS = [str(x).lower() for x in P["HIT_MARKERS"]]
+        CHURN_COMMON = dict(P["CHURN_COMMON"])           # Churning fields every band shares (gtw, ranges, jqty2, maxprofit, maxloss)
+        ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN_COMMON has it
+        MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])
+        BANDS = {}                                       # "250" -> its settings; see params.ini BANDS
+        for name, b in dict(P["BANDS"]).items():
+            churn = dict(CHURN_COMMON, **dict(b["CHURN"]))
+            BANDS[str(name)] = dict(lo=float(b["MIN_PREMIUM"]), hi=float(b["MAX_PREMIUM"]), sl=float(b["SL_OFFSET"]),
+                                    jqty_after=int(b["JQTY1_AFTER_HALF"]), trail_at=float(b.get("M2M_TRAIL_AT", 0)),
+                                    churn=churn, maxqty=int(churn["maxqty"]), half=int(churn["maxqty"]) // 2 - 1)
         self.use(locals())
 
         app = current()
         m = app.master
         IST = self.tz
-        if DI_HIGH <= 0 or MIN_PREMIUM <= 0:
-            raise ValueError("DI_HIGH and MIN_PREMIUM must be above 0")
+        if DI_HIGH <= 0 or not BANDS:
+            raise ValueError("DI_HIGH must be above 0 and BANDS must name at least one band")
 
         def svc():
             return current().get("nats") or NO_SERVICE
@@ -97,25 +93,30 @@ class NiftyDiChurn(IndiaSelfClosing):
         _, CE_TOKENS = chain("CE")
         WANTED = set(PE_TOKENS) | set(CE_TOKENS) | {FUTURE}
         print(f"{STRATEGY}: {UNDERLYING} future {FUTURE}, expiry {pd.Timestamp(EXPIRY):%Y-%m-%d}: {len(PE_TOKENS)} PE / {len(CE_TOKENS)} CE, "
-              f"user {USER}, di +-{DI_HIGH:g}, premium {PREMIUM}")
+              f"user {USER}, di +-{DI_HIGH:g}, bands " + ", ".join(f"{b['lo']:g}-{b['hi']:g}" for b in BANDS.values()))
 
-        # ---- state ---------------------------------------------------------------------------------------------------------
+        # ---- state: one entry per (band, side), keyed "250 CE" -----------------------------------------------------------------
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
-        opt_di = {}                                       # option token -> its latest 1-minute candle di
-        opt_min = {}                                      # option token -> the minute (ns) of that candle
         BAR_NS = int(app.shared.get("candle_seconds", 60)) * 1_000_000_000      # one candle bar, in ns
-        sides = {s: {"pf": None, "state": "IDLE", "token": None, "first_fill": None, "why": "", "unsub_timer": None, "tgtsl": {}, "bumped": False, "trailed": False,
-                     "flat": False, "actpos": "", "rows": 0}       # from its latest strategy_events actpos row; rows = how many seen
-                 for s in ("PE", "CE")}
-        MAXQTY = int(CHURN["maxqty"])
+        KEYS = [f"{band} {side}" for band in BANDS for side in ("PE", "CE")]
+        sides = {k: {"band": k.split()[0], "side": k.split()[1], "pf": None, "state": "IDLE", "token": None, "first_fill": None,
+                     "why": "", "unsub_timer": None, "extra": {}, "bumped": False, "trailed": False,
+                     "flat": False, "actpos": "", "rows": 0}       # flat / actpos / rows: from its latest strategy_events actpos row
+                 for k in KEYS}
+        armed = {band: {"side": None, "token": None, "px": None, "since": None, "fut_di": None} for band in BANDS}
         last = {"di": None, "minute": None}
 
-        def payload(token, **extra):
+        def key(band, side):
+            return f"{band} {side}"
+
+        def payload(k, token, **extra):
+            s = sides[k]
             p = {"strategyname": "Churning", "side": "BUY", "PRNT": 1, "openq": 0, "tpr": 0.0, "target": 0.0, "stoploss": 0.0}
-            if "gtw" not in CHURN and "SERVERCODE" in ENGINE:
+            churn = BANDS[s["band"]]["churn"]
+            if "gtw" not in churn and "SERVERCODE" in ENGINE:
                 p["gtw"] = int(ENGINE["SERVERCODE"])
-            p.update(CHURN)
+            p.update(churn)
             p.update(extra)
             p.update({"T1": int(token), "USERIDENTIFIER": USER, "user_id": USER})
             return p
@@ -123,17 +124,16 @@ class NiftyDiChurn(IndiaSelfClosing):
         PAUSE = {"Action": "Pause", "USERIDENTIFIER": USER, "user_id": USER}
         UNPAUSE = {"Action": "UnPause", "USERIDENTIFIER": USER, "user_id": USER}
 
-        def run_steps(side, label, steps, after_ok=None, after_fail=None):
+        def run_steps(k, label, steps, after_ok=None, after_fail=None):
             """steps: [(name, cmd, payload)] back to back on the side's lane, each only after the previous one was ACKed ok."""
-            s = sides[side]
-            pf = s["pf"]
+            pf = sides[k]["pf"]
 
             async def job(call):
                 r = None
                 for name, cmd, body in steps:
                     r = await call(cmd, body)
                     ok = bool(getattr(r, "ok", False))
-                    print(f"{STRATEGY}: {side} PF {pf} {name} {'ok' if ok else 'FAILED: ' + str(getattr(r, 'status', r))}")
+                    print(f"{STRATEGY}: {k} PF {pf} {name} {'ok' if ok else 'FAILED: ' + str(getattr(r, 'status', r))}")
                     if not ok:
                         if after_fail:
                             after_fail()
@@ -144,53 +144,50 @@ class NiftyDiChurn(IndiaSelfClosing):
             return svc().submit(pf, job, user=USER, client=STRATEGY, label=label)
 
         # ---- choosing the option -------------------------------------------------------------------------------------------
-        def pick(side):
-            """The option of that side to churn. No MAX_PREMIUM: last price >= MIN_PREMIUM, the closest to it.
-            With MAX_PREMIUM (a price band): MIN_PREMIUM <= price < MAX_PREMIUM, the closest to the band's middle.
-            None if no price qualifies yet."""
-            aim = MIN_PREMIUM if MAX_PREMIUM is None else (MIN_PREMIUM + MAX_PREMIUM) / 2
+        def pick(band, side):
+            """The band's option of that side: priced lo <= px < hi, the closest to the band's middle. None if none qualifies yet."""
+            B = BANDS[band]
+            aim = (B["lo"] + B["hi"]) / 2
             best = None
             for t in (PE_TOKENS if side == "PE" else CE_TOKENS):
                 px = ltp.get(t)
-                if px is None or px < MIN_PREMIUM or (MAX_PREMIUM is not None and px >= MAX_PREMIUM):
+                if px is None or px < B["lo"] or px >= B["hi"]:
                     continue
                 if best is None or abs(px - aim) < abs(best[1] - aim):
                     best = (t, px)
             return best
 
         # ---- switching sides -----------------------------------------------------------------------------------------------
-        def activate(side, got):
-            s = sides[side]
-            token, px = got
-            s.update(state="ACTIVE", token=token, first_fill=None, why="", tgtsl={}, bumped=False, trailed=False)
-            print(f"{STRATEGY}: {side} side ON -- PF {s['pf']} token {token} ({m.symbol_of.get(token, token)}) at {px:g}")
-            body = payload(token)
-            run_steps(side, f"{side} on", [("subscribe", "subscribe", body), ("pause", "pause_unpause", PAUSE),
-                                           ("apply", "apply", body), ("unpause", "pause_unpause", UNPAUSE)])
+        def activate(k, token, px):
+            s = sides[k]
+            s.update(state="ACTIVE", token=token, first_fill=None, why="", extra={}, bumped=False, trailed=False)
+            print(f"{STRATEGY}: {k} ON -- PF {s['pf']} token {token} ({m.symbol_of.get(token, token)}) at {px:g}")
+            body = payload(k, token)
+            run_steps(k, f"{k} on", [("subscribe", "subscribe", body), ("pause", "pause_unpause", PAUSE),
+                                     ("apply", "apply", body), ("unpause", "pause_unpause", UNPAUSE)])
 
-        def schedule_unsub(side):
+        def schedule_unsub(k):
             """WINDING and flat (E = X): unsubscribe UNSUB_AFTER_S from now, once."""
-            s = sides[side]
+            s = sides[k]
             if s["state"] == "WINDING" and s["unsub_timer"] is None and s["flat"]:
-                print(f"{STRATEGY}: {side} side PF {s['pf']} is flat ({s['actpos']}): unsubscribing in {UNSUB_AFTER_S:g}s")
-                s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, side)
+                print(f"{STRATEGY}: {k} PF {s['pf']} is flat ({s['actpos']}): unsubscribing in {UNSUB_AFTER_S:g}s")
+                s["unsub_timer"] = self.later(UNSUB_AFTER_S, unsubscribe, k)
 
         SQUAREUP_WAIT_S = 30           # after a switch's squareup: no fresh actpos row by then and the last one was flat -> unsubscribe anyway
 
-        def wind_down(side, why, squareup):
+        def wind_down(k, why, squareup):
             """ACTIVE -> WINDING, unsubscribed once it shows flat (E = X).
-            squareup=True (the other side was switched on): ACTIVE -> SQUARING, a squareup is sent, and only once it is ACKed ok -> WINDING.
-            Only an actpos row that arrives AFTER the ACK counts; if none comes within SQUAREUP_WAIT_S (the side was already flat, so the
-            engine has nothing new to say) and its last row was flat, it is unsubscribed anyway."""
-            s = sides[side]
+            squareup=True (the band's other side was switched on): ACTIVE -> SQUARING, a squareup is sent, and only once it is ACKed ok
+            -> WINDING. Only an actpos row after the ACK counts; none within SQUAREUP_WAIT_S and the last one flat -> unsubscribed anyway."""
+            s = sides[k]
             if s["state"] != "ACTIVE":
                 return
             if not squareup:
                 s.update(state="WINDING", why=why)
-                print(f"{STRATEGY}: {side} side PF {s['pf']} done ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
+                print(f"{STRATEGY}: {k} PF {s['pf']} done ({why}); unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
                 return
             s.update(state="SQUARING", why=why)
-            print(f"{STRATEGY}: {side} side PF {s['pf']} squareup ({why})")
+            print(f"{STRATEGY}: {k} PF {s['pf']} squareup ({why})")
 
             def squared():
                 with lock:
@@ -198,22 +195,22 @@ class NiftyDiChurn(IndiaSelfClosing):
                         return
                     was_flat, seen = s["flat"], s["rows"]
                     s.update(state="WINDING", flat=False)                  # only a row after the squareup counts
-                    print(f"{STRATEGY}: {side} side PF {s['pf']} squared up; unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
+                    print(f"{STRATEGY}: {k} PF {s['pf']} squared up; unsubscribe {UNSUB_AFTER_S:g}s after it shows E = X")
 
                 def no_news():
                     with lock:
                         if s["state"] == "WINDING" and s["unsub_timer"] is None and s["rows"] == seen and was_flat:
                             s["flat"] = True
-                            print(f"{STRATEGY}: {side} side PF {s['pf']}: no new actpos row in {SQUAREUP_WAIT_S}s and it was flat")
-                            schedule_unsub(side)
+                            print(f"{STRATEGY}: {k} PF {s['pf']}: no new actpos row in {SQUAREUP_WAIT_S}s and it was flat")
+                            schedule_unsub(k)
                 self.later(SQUAREUP_WAIT_S, no_news)
 
             def not_squared():
-                print(f"{STRATEGY}: {side} side PF {s['pf']} squareup FAILED -- it may still be churning; check it on the console")
-            run_steps(side, f"{side} squareup", [("squareup", "squareup", None)], after_ok=squared, after_fail=not_squared)
+                print(f"{STRATEGY}: {k} PF {s['pf']} squareup FAILED -- it may still be churning; check it on the console")
+            run_steps(k, f"{k} squareup", [("squareup", "squareup", None)], after_ok=squared, after_fail=not_squared)
 
-        def unsubscribe(side):
-            s = sides[side]
+        def unsubscribe(k):
+            s = sides[k]
             with lock:
                 if s["state"] != "WINDING" or not self.alive():
                     s["unsub_timer"] = None
@@ -223,66 +220,61 @@ class NiftyDiChurn(IndiaSelfClosing):
             def done():
                 with lock:
                     s.update(state="IDLE", token=None, first_fill=None, unsub_timer=None, why="", flat=False, actpos="")
-                print(f"{STRATEGY}: {side} side PF {s['pf']} unsubscribed -- IDLE")
+                print(f"{STRATEGY}: {k} PF {s['pf']} unsubscribed -- IDLE")
 
             def failed():
                 with lock:
                     s["unsub_timer"] = None                       # tried again on its next flat row
-                print(f"{STRATEGY}: {side} side PF {s['pf']} unsubscribe FAILED -- tried again on its next E = X row")
-            run_steps(side, f"{side} unsub", [("unsubscribe", "unsubscribe", payload(token))], after_ok=done, after_fail=failed)
+                print(f"{STRATEGY}: {k} PF {s['pf']} unsubscribe FAILED -- tried again on its next E = X row")
+            run_steps(k, f"{k} unsub", [("unsubscribe", "unsubscribe", payload(k, token))], after_ok=done, after_fail=failed)
 
-        # ARM and TRIGGER:
-        #   the future's di ARMS a side: the option is picked then (see pick: >= MIN_PREMIUM, or inside the band) and remembered.
-        #   it TRIGGERS right away once this side is IDLE (no option-di gate): only then is the other side
-        #   squared up and this side switched on. A future di for the OTHER side replaces the arm (the old one is forgotten).
-        armed = {"side": None, "token": None, "px": None, "since": None, "fut_di": None}
-
-        def disarm(why=""):
-            if armed["side"] is not None and why:
-                print(f"{STRATEGY}: {armed['side']} arm on {m.symbol_of.get(armed['token'], armed['token'])} dropped ({why})")
-            armed.update(side=None, token=None, px=None, since=None, fut_di=None)
+        # ---- ARM and TRIGGER, per band ---------------------------------------------------------------------------------------
+        def disarm(band, why=""):
+            a = armed[band]
+            if a["side"] is not None and why:
+                print(f"{STRATEGY}: {band} {a['side']} arm on {m.symbol_of.get(a['token'], a['token'])} dropped ({why})")
+            a.update(side=None, token=None, px=None, since=None, fut_di=None)
 
         def may_trade():
             return self.in_window() and self.may_enter() and self.sending
 
         def on_signal(di, minute):
-            """The future's di: arm (or re-arm) a side."""
+            """The future's di: arm (or re-arm) the wanted side in every band."""
             want = "CE" if di >= DI_HIGH else "PE" if di <= -DI_HIGH else None
             if want is None or not may_trade():
                 return
             with lock:
-                if armed["side"] == want:
-                    return                                       # already armed for this side: keep its option
-                if armed["side"] is not None:
-                    disarm(f"future di {di:+.2f} now says {want}")
-                if sides[want]["state"] != "IDLE":
-                    return                                       # this side is running or winding down: nothing to arm
-                got = pick(want)
-                if got is None:
-                    print(f"{STRATEGY}: {want} side: future di {di:+.2f} but no option at {PREMIUM} has a price yet")
-                    return
-                armed.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
-                print(f"{STRATEGY}: {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}; "
-                      f"triggers once {want} is idle")
+                for band, a in armed.items():
+                    if a["side"] == want:
+                        continue                                 # already armed for this side: keep its option
+                    if a["side"] is not None:
+                        disarm(band, f"future di {di:+.2f} now says {want}")
+                    if sides[key(band, want)]["state"] != "IDLE":
+                        continue                                 # this side is running or winding down: nothing to arm
+                    got = pick(band, want)
+                    if got is None:
+                        B = BANDS[band]
+                        print(f"{STRATEGY}: {band} {want}: future di {di:+.2f} but no option priced {B['lo']:g}-{B['hi']:g} yet")
+                        continue
+                    a.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
+                    print(f"{STRATEGY}: {band} {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}")
 
         def check_trigger():
-            """The armed option's own di: trigger (square up the other side, switch this side on)."""
-            if armed["side"] is None or not may_trade():
+            """Every armed band whose side is IDLE: square up its other side, switch this side on."""
+            if not may_trade():
                 return
             with lock:
-                side, token = armed["side"], armed["token"]
-                if side is None:
-                    return
-                odi = opt_di.get(token)                          # shown only: the option's di no longer gates the trigger
-                if sides[side]["state"] != "IDLE":
-                    return                                       # still winding down from before: stays armed
-                other = "CE" if side == "PE" else "PE"
-                px = ltp.get(token, armed["px"])
-                print(f"{STRATEGY}: {side} TRIGGERED -- {m.symbol_of.get(token, token)} di {'-' if odi is None else format(odi, '+.2f')} (armed by future di {armed['fut_di']:+.2f})")
-                disarm()
-                if sides[other]["state"] == "ACTIVE":
-                    wind_down(other, f"{side} triggered", squareup=True)
-                activate(side, (token, px))
+                for band, a in armed.items():
+                    side, token = a["side"], a["token"]
+                    if side is None or sides[key(band, side)]["state"] != "IDLE":
+                        continue                                 # not armed, or still winding down from before: stays armed
+                    other = key(band, "CE" if side == "PE" else "PE")
+                    px = ltp.get(token, a["px"])
+                    print(f"{STRATEGY}: {band} {side} TRIGGERED -- {m.symbol_of.get(token, token)} (armed by future di {a['fut_di']:+.2f})")
+                    disarm(band)
+                    if sides[other]["state"] == "ACTIVE":
+                        wind_down(other, f"{band} {side} triggered", squareup=True)
+                    activate(key(band, side), token, px)
 
         # ---- the candles: prices of the chain, and di of the future once a minute ---------------------------------------
         def on_candle(update, is_replay):
@@ -296,66 +288,35 @@ class NiftyDiChurn(IndiaSelfClosing):
                     continue
                 if close is not None and close > 0:
                     ltp[tok] = float(close)
-                if d is not None and tok != FUTURE:
-                    opt_di[tok] = float(d)                       # each option's latest candle di ...
-                    opt_min[tok] = pd.Timestamp(minute).value    # ... and the minute it is of
                 if tok == FUTURE and d is not None:
                     di, fut_min, last["minute"] = float(d), pd.Timestamp(minute).value, minute
             if di is not None:
                 last["di"] = di
-                with lock:                                       # a future bar past the arm's last bar: the arm is forgotten
-                    if armed["side"] is not None and fut_min > armed["since"] + ARM_MAX_BARS * BAR_NS:
-                        disarm(f"its side was not idle within {ARM_MAX_BARS} bars")
+                with lock:                                       # a future bar past an arm's last bar: that arm is forgotten
+                    for band, a in armed.items():
+                        if a["side"] is not None and fut_min > a["since"] + ARM_MAX_BARS * BAR_NS:
+                            disarm(band, f"its side was not idle within {ARM_MAX_BARS} bars")
                 on_signal(di, fut_min)                           # arm first ...
-            check_trigger()                                      # ... then the armed option's di (this batch may carry its candle)
+            check_trigger()                                      # ... then switch on what is armed and idle
 
-        # ---- strategy_events: the hits and E = X --------------------------------------------------------------------------
-        def side_of_wire(wire_pf):
+        # ---- strategy_events: the hits, E = X, half-way jqty1, trailing ------------------------------------------------------
+        def key_of_wire(wire_pf):
             pf = int(wire_pf) - USER * PF_PER_USER
-            for side, s in sides.items():
+            for k, s in sides.items():
                 if s["pf"] == pf:
-                    return side
+                    return k
             return None
 
-        HALF = MAXQTY // 2 - 1                           # E = X = maxqty/2 - 1 (3 of 8) switches jqty1
+        def change(k, label, **fields):
+            """Pause -> apply (with every change made so far in this run, plus `fields`) -> UnPause."""
+            s = sides[k]
+            s["extra"] = dict(s["extra"], **fields)
+            run_steps(k, f"{k} {label}", [("pause", "pause_unpause", PAUSE),
+                                          (f"apply {label}", "apply", payload(k, s["token"], **s["extra"])),
+                                          ("unpause", "pause_unpause", UNPAUSE)])
 
-        def bump_jqty1(side):
-            """E >= maxqty/2 - 1 (entries only, flat or not): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause, once per side's run.
-            The apply keeps the target / stoploss already set from the first fill."""
-            s = sides[side]
-            s["bumped"] = True
-            extra = dict(s["tgtsl"], jqty1=JQTY1_AFTER_HALF)
-            s["tgtsl"] = extra
-            print(f"{STRATEGY}: {side} PF {s['pf']} at {s['actpos']} (maxqty/2 - 1 of {MAXQTY}): jqty1 -> {JQTY1_AFTER_HALF}")
-            run_steps(side, f"{side} jqty1", [("pause", "pause_unpause", PAUSE),
-                                              (f"apply jqty1={JQTY1_AFTER_HALF}", "apply", payload(s["token"], **extra)),
-                                              ("unpause", "pause_unpause", UNPAUSE)])
-
-        def trail_maxloss(side, pnl):
-            """The side's curpnl reached M2M_TRAIL_AT: Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause, once per side's run.
-            The apply keeps the target / stoploss / jqty1 already set."""
-            s = sides[side]
-            s["trailed"] = True
-            extra = dict(s["tgtsl"], maxloss=MAXLOSS_AFTER_TRAIL)
-            s["tgtsl"] = extra
-            print(f"{STRATEGY}: {side} PF {s['pf']} curpnl {pnl:g} >= {M2M_TRAIL_AT:g}: maxloss -> {MAXLOSS_AFTER_TRAIL:g}")
-            run_steps(side, f"{side} trail", [("pause", "pause_unpause", PAUSE),
-                                              (f"apply maxloss={MAXLOSS_AFTER_TRAIL:g}", "apply", payload(s["token"], **extra)),
-                                              ("unpause", "pause_unpause", UNPAUSE)])
-
-        import re
         ACTPOS = re.compile(r"actpos=O\[(-?\d+)\]\s*E\[(\d+)\]\s*X\[(\d+)\]", re.I)
         CURPNL = re.compile(r"curpnl=(-?\d+(?:\.\d+)?)", re.I)
-
-        def curpnl(text):
-            """curpnl=325 -> 325.0 (the engine's M2M of the portfolio, rupees), or None when the row has none."""
-            g = CURPNL.search(text)
-            return float(g.group(1)) if g else None
-
-        def actpos(text):
-            """actpos=O[0] E[6] X[6] -> (open, entries, exits), or None when the row has no actpos."""
-            g = ACTPOS.search(text)
-            return (int(g.group(1)), int(g.group(2)), int(g.group(3))) if g else None
 
         def on_event(update, is_replay):
             for kind in ("added", "modified"):
@@ -365,14 +326,16 @@ class NiftyDiChurn(IndiaSelfClosing):
                 for wire_pf, text in zip(ch["PF"], ch["Payload"]):
                     if wire_pf is None or not text:
                         continue
-                    side = side_of_wire(wire_pf)
-                    if side is None:
+                    k = key_of_wire(wire_pf)
+                    if k is None:
                         continue
                     text = str(text)
                     low = text.lower()
-                    pos = actpos(text)
+                    g = ACTPOS.search(text)
+                    pos = (int(g.group(1)), int(g.group(2)), int(g.group(3))) if g else None
                     with lock:
-                        s = sides[side]
+                        s = sides[k]
+                        B = BANDS[s["band"]]
                         if s["state"] == "IDLE":
                             continue
                         if pos is not None:
@@ -382,17 +345,23 @@ class NiftyDiChurn(IndiaSelfClosing):
                         if s["state"] == "ACTIVE":
                             hit = next((h for h in HIT_MARKERS if h in low), None)
                             if hit:
-                                wind_down(side, hit, squareup=False)
-                            elif pos is not None and s["flat"] and pos[1] >= MAXQTY:
-                                wind_down(side, f"E = X = maxqty {MAXQTY}", squareup=False)
-                            elif pos is not None and pos[1] >= HALF and not s["bumped"]:          # E reached it, flat or not
-                                bump_jqty1(side)
-                            pnl = curpnl(text)
-                            if s["state"] == "ACTIVE" and pnl is not None and M2M_TRAIL_AT > 0 and pnl >= M2M_TRAIL_AT and not s["trailed"]:
-                                trail_maxloss(side, pnl)
-                        schedule_unsub(side)                       # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
+                                wind_down(k, hit, squareup=False)
+                            elif pos is not None and s["flat"] and pos[1] >= B["maxqty"]:
+                                wind_down(k, f"E = X = maxqty {B['maxqty']}", squareup=False)
+                            elif pos is not None and pos[1] >= B["half"] and not s["bumped"]:     # E reached it, flat or not
+                                s["bumped"] = True
+                                print(f"{STRATEGY}: {k} PF {s['pf']} at {s['actpos']}: jqty1 -> {B['jqty_after']}")
+                                change(k, f"jqty1={B['jqty_after']}", jqty1=B["jqty_after"])
+                            c = CURPNL.search(text)
+                            pnl = float(c.group(1)) if c else None
+                            if (s["state"] == "ACTIVE" and pnl is not None and B["trail_at"] > 0 and pnl >= B["trail_at"]
+                                    and not s["trailed"]):
+                                s["trailed"] = True
+                                print(f"{STRATEGY}: {k} PF {s['pf']} curpnl {pnl:g} >= {B['trail_at']:g}: maxloss -> {MAXLOSS_AFTER_TRAIL:g}")
+                                change(k, f"maxloss={MAXLOSS_AFTER_TRAIL:g}", maxloss=MAXLOSS_AFTER_TRAIL)
+                        schedule_unsub(k)                          # WINDING and flat -> unsubscribe in UNSUB_AFTER_S
 
-        # ---- orders_trade: the first fill sets the target and the stoploss ----------------------------------------------------
+        # ---- orders_trade: the first fill sets the stoploss price (no target) --------------------------------------------------
         def on_trade(update, is_replay):
             ch = update.added(["PF", "token", "buy_sell", "fill_quantity", "fill_price"])
             if not ch:
@@ -400,35 +369,33 @@ class NiftyDiChurn(IndiaSelfClosing):
             for wire_pf, tok, bs, qty, price in zip(ch["PF"], ch["token"], ch["buy_sell"], ch["fill_quantity"], ch["fill_price"]):
                 if wire_pf is None or not qty or qty <= 0 or not price or bs != 1:      # the entry is a BUY (side "BUY")
                     continue
-                side = side_of_wire(wire_pf)
-                if side is None:
+                k = key_of_wire(wire_pf)
+                if k is None:
                     continue
                 with lock:
-                    s = sides[side]
+                    s = sides[k]
                     if s["state"] != "ACTIVE" or s["first_fill"] is not None or int(tok) != s["token"]:
                         continue
                     div = m.divisor_of.get(int(tok)) or app.market.price_div
                     fill = round(float(price) / div, 2)
                     s["first_fill"] = fill
-                    sl = round(fill - SL_OFFSET, 2) if SL_OFFSET > 0 else 0.0       # 0 = no stoploss price
-                    s["tgtsl"] = dict(s["tgtsl"], stoploss=sl)                      # keeps a jqty1 / maxloss already changed; no target price
-                    print(f"{STRATEGY}: {side} PF {s['pf']} first fill {fill:g} -> stoploss {sl:g}")
-                    run_steps(side, f"{side} sl", [("pause", "pause_unpause", PAUSE),
-                                                       ("apply sl", "apply", payload(s["token"], **s["tgtsl"])),
-                                                       ("unpause", "pause_unpause", UNPAUSE)])
+                    off = BANDS[s["band"]]["sl"]
+                    sl = round(fill - off, 2) if off > 0 else 0.0               # 0 = no stoploss price
+                    print(f"{STRATEGY}: {k} PF {s['pf']} first fill {fill:g} -> stoploss {sl:g}")
+                    change(k, "sl", stoploss=sl)
 
         # ---- start ------------------------------------------------------------------------------------------------------
         nats_connect(user=USER, client=STRATEGY)
         registry_connect()
         algo_start(USER, STRATEGY, pf_start=PF_START)
-        pf_track(STRATEGY, [FUTURE], slots=2)
+        pf_track(STRATEGY, [FUTURE], slots=len(KEYS))
         nats_send(True, client=STRATEGY)                           # pf_assign gives no number while sending is off
-        for k, side in enumerate(("PE", "CE")):                   # two fixed portfolios, found again after a restart
-            a = pf_assign(STRATEGY, FUTURE, FUTURE, name=f"{UNDERLYING} di churn {side}", slot=k)
+        for slot, k in enumerate(KEYS):                            # fixed portfolios, found again after a restart
+            a = pf_assign(STRATEGY, FUTURE, FUTURE, name=f"{UNDERLYING} di churn {k}", slot=slot)
             if not a:
-                raise RuntimeError(f"{STRATEGY}: no portfolio for the {side} side (is sending on?)")
-            sides[side]["pf"] = int(a["pf"])
-        print(f"{STRATEGY}: PE side PF {sides['PE']['pf']}, CE side PF {sides['CE']['pf']}")
+                raise RuntimeError(f"{STRATEGY}: no portfolio for {k} (is sending on?)")
+            sides[k]["pf"] = int(a["pf"])
+        print(f"{STRATEGY}: portfolios " + ", ".join(f"{k} {s['pf']}" for k, s in sides.items()))
 
         events = app.tables.get("strategy_events") or globals().get("strategy_events")
         trades = app.tables.get("orders_trade") or globals().get("orders_trade")
@@ -442,47 +409,37 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         # ---- exit / status -------------------------------------------------------------------------------------------------
         def positions():
-            return {side: s for side, s in sides.items() if s["state"] != "IDLE"}
+            return {k: s for k, s in sides.items() if s["state"] != "IDLE"}
 
-        def leave(side, why):
-            s = sides[side]
-            print(f"{STRATEGY}: {side} PF {s['pf']}: squareup ({why})")
+        def leave(k, why):
+            s = sides[k]
+            print(f"{STRATEGY}: {k} PF {s['pf']}: squareup ({why})")
             with lock:
                 if s["state"] == "ACTIVE":
                     s.update(state="WINDING", why=why)
             svc().squareup(s["pf"], user=USER, client=STRATEGY)
 
         def release_all():
-            for side, s in sides.items():
+            for k, s in sides.items():
                 if s["state"] != "IDLE" and s["token"] is not None:
-                    svc().send(s["pf"], "unsubscribe", payload(s["token"]), user=USER, client=STRATEGY)
+                    svc().send(s["pf"], "unsubscribe", payload(k, s["token"]), user=USER, client=STRATEGY)
                     s.update(state="IDLE", token=None)
 
         def report():
             print(f"   future {FUTURE}  last di {last['di'] if last['di'] is None else format(last['di'], '+.2f')}  at {last['minute']}")
-            if armed["side"]:
-                t = armed["token"]
-                odi = opt_di.get(t)
-                print(f"   ARMED {armed['side']}: {m.symbol_of.get(t, t)} (picked at {armed['px']:g}, future di {armed['fut_di']:+.2f}), "
-                      f"its di now {'-' if odi is None else format(odi, '+.2f')}, waits for {armed['side']} to be idle")
-            else:
-                print("   not armed")
-            for side, s in sides.items():
+            for band, a in armed.items():
+                if a["side"]:
+                    print(f"   {band} ARMED {a['side']}: {m.symbol_of.get(a['token'], a['token'])} (picked at {a['px']:g}, "
+                          f"future di {a['fut_di']:+.2f}), waits for it to be idle")
+            for k, s in sides.items():
                 tok = s["token"]
-                print(f"   {side}  PF {s['pf']}  {s['state']:<7}  token {tok or '-'} {m.symbol_of.get(tok, '') if tok else ''}"
-                      f"  first fill {s['first_fill'] if s['first_fill'] is not None else '-'}  {s['why']}")
+                print(f"   {k:<7} PF {s['pf']}  {s['state']:<8} token {tok or '-'} {m.symbol_of.get(tok, '') if tok else ''}"
+                      f"  first fill {s['first_fill'] if s['first_fill'] is not None else '-'}  {s['actpos']}  {s['why']}")
 
-        self.bind(positions=positions, leave=leave, release_all=release_all, report=report, label=lambda side: f"{side} side",
-                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g}, premium {PREMIUM}, user {USER}",
-                  portfolios=lambda: [{"position": f"{side} side", "pf": s["pf"], "state": s["state"], "token": s["token"],
-                                       "first_fill": s["first_fill"]} for side, s in sides.items()])
+        self.bind(positions=positions, leave=leave, release_all=release_all, report=report, label=lambda k: k,
+                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g}, bands {', '.join(BANDS)}, user {USER}",
+                  portfolios=lambda: [{"position": k, "pf": s["pf"], "state": s["state"], "token": s["token"],
+                                       "first_fill": s["first_fill"]} for k, s in sides.items()])
 
 
-
-# ---- the price-band series: one copy of the class per band, each reading [nifty_di_band_<low>] --------------------------------------
-BANDS = (100, 150, 200, 250)
-for _lo in BANDS:
-    strategy(f"nifty_di_band_{_lo}", market="india")(
-        type(f"NiftyDiBand{_lo}", (NiftyDiChurn,), {"EXPORT": f"nifty_di_{_lo}"}))     # nifty_di_100_status() ...
-for _lo in BANDS:
-    algo_start(f"nifty_di_band_{_lo}")
+algo_start("nifty_churning_jqty")
