@@ -192,7 +192,8 @@ class Hub:
             try:
                 from deephaven import new_table
                 from deephaven.column import int_col
-                with self.exec_ctx:
+                from algo.series.absolute import liveness_scope
+                with self.exec_ctx, liveness_scope():                 # the one-row table is released once the filter has it
                     (self._keys.add if on else self._keys.delete)(new_table([int_col("token", [token])]))
             except Exception as e:
                 print(f"hub: token {token} could not be {'added to' if on else 'removed from'} the tick filter ({e})")
