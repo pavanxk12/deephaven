@@ -1214,7 +1214,11 @@ _NAME = re.compile(r"^[A-Za-z0-9&_.\- ]{1,40}$")
 def liveness_scope():
     """Deephaven's liveness scope (imported here, so this module still loads without Deephaven). A table made inside it -- a where() on a live
     table keeps ticking for as long as it is alive -- is released when the block ends; outside one it would live on in the session for good."""
-    from deephaven.liveness_scope import liveness_scope as scope
+    try:
+        from deephaven.liveness_scope import liveness_scope as scope
+    except ImportError:                                             # no Deephaven (tests, a plain Python run): nothing to release
+        from contextlib import nullcontext
+        return nullcontext()
     return scope()
 
 
