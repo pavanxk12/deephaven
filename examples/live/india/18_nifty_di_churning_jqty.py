@@ -1,6 +1,6 @@
 # NIFTY DEPTH-IMBALANCE CHURNING, PRICE-BAND SERIES -- ONE strategy that runs the engine's Churning module in every option price band
 # (BANDS) at once, switched by the candles' `di` column of the nearest NIFTY future (the bar's summed 5-level depth imbalance).
-# Every number is in params.ini, section [nifty_churning_jqty].
+# Every number is in params.ini, section [nifty_di_churning].
 #
 #   BANDS: each band (e.g. "250": premium 250..300) has its own CE side and PE side (two portfolios) and its own churn values
 #   (ival / jval / sval / maxqty / ...). All bands follow the same signal; each band churns ONE option at a time.
@@ -24,15 +24,15 @@
 #       ACTIVE  -> the band's other side is switched on: squareup -> SQUARING; the squareup ACKed ok      -> WINDING
 #       WINDING -> strategy_events shows it flat (E = X) -> unsubscribe UNSUB_AFTER_S later -> IDLE
 #
-# Start: running this file (algo_start("nifty_churning_jqty")). Then algo_status / algo_exit / algo_stop("nifty_di_churn2"),
-# or nifty_di2_status() / nifty_di2_exit_all() / nifty_di2_stop(). EXIT_AT squares up and unsubscribes every side.
+# Start: running this file (algo_start("nifty_di_churning")). Then algo_status / algo_exit / algo_stop("nifty_di_churning"),
+# or nifty_di_churning_status() / nifty_di_churning_exit_all() / nifty_di_churning_stop(). EXIT_AT squares up and unsubscribes every side.
 
 from algo.strategies import IndiaSelfClosing, strategy
 
 
-@strategy("nifty_churning_jqty", market="india")
+@strategy("nifty_di_churning", market="india")
 class NiftyDiChurn(IndiaSelfClosing):
-    EXPORT = "nifty_di2"
+    EXPORT = "nifty_di_churning"
 
     def build(self):
         import re
@@ -45,7 +45,7 @@ class NiftyDiChurn(IndiaSelfClosing):
         from algo.comms.nats_service import NO_SERVICE
         from algo.core.config import PF_PER_USER
 
-        # =============================== USER INPUT (params.ini [nifty_churning_jqty]) ===============================
+        # =============================== USER INPUT (params.ini [nifty_di_churning]) ===============================
         P = self.P
         USER = int(P["USER"])
         STRATEGY = P["STRATEGY"]
@@ -442,4 +442,4 @@ class NiftyDiChurn(IndiaSelfClosing):
                                        "first_fill": s["first_fill"]} for k, s in sides.items()])
 
 
-algo_start("nifty_churning_jqty")
+algo_start("nifty_di_churning")

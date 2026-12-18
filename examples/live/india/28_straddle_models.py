@@ -1,6 +1,6 @@
 # INDIA STRADDLE MODELS -- switches on the engine's own STRADDLE module for NIFTY, one portfolio per MODEL (1 and 3), and
 # switches them off again at EXIT_AT. The engine trades the straddle itself; this script only subscribes, sets the limits and
-# closes. Every number is in params.ini, section [straddle_models].
+# closes. Every number is in params.ini, section [nifty_straddle].
 #
 #   At start, for each model in MODELS (its own portfolio):
 #       1. subscribe   {QTY, MODEL, ALGOID, ACCOUNT, M2MLIMIT, EXPIRYDATE, SERVERCODE, TIMEOFFSET, FUTURETOKEN, TURNOVERLIMIT,
@@ -14,15 +14,15 @@
 #   EXPIRYDATE   NIFTY's nearest option expiry from the master (today or later), as YYYYMMDD.
 #   FUTURETOKEN  NIFTY's nearest future (not expired) from the master.
 #
-# Start: algo_start("straddle_models"). Then algo_status / algo_exit (square up + unsubscribe now) / algo_stop("straddle_models"),
-# or straddle_models_status() / straddle_models_exit_all() / straddle_models_stop().
+# Start: algo_start("nifty_straddle"). Then algo_status / algo_exit (square up + unsubscribe now) / algo_stop("nifty_straddle"),
+# or nifty_straddle_status() / nifty_straddle_exit_all() / nifty_straddle_stop().
 
 from algo.strategies import IndiaSelfClosing, strategy
 
 
-@strategy("straddle_models", market="india")
+@strategy("nifty_straddle", market="india")
 class StraddleModels(IndiaSelfClosing):
-    EXPORT = "straddle_models"
+    EXPORT = "nifty_straddle"
 
     def build(self):
         import threading
@@ -37,7 +37,7 @@ class StraddleModels(IndiaSelfClosing):
 
         from algo.strategies import ptime as _ptime
 
-        # =============================== USER INPUT (params.ini [straddle_models]) ===============================
+        # =============================== USER INPUT (params.ini [nifty_straddle]) ===============================
         P = self.P
         USER = int(P["USER"])
         STRATEGY = P["STRATEGY"]
@@ -152,7 +152,7 @@ class StraddleModels(IndiaSelfClosing):
                 activate(model, a["pf"], cfg["QTY"])
 
         # ---- exit -------------------------------------------------------------------------------------------------------
-        def straddle_models_exit():
+        def nifty_straddle_exit():
             """Square up every model's portfolio now, then unsubscribe each UNSUB_AFTER_S later."""
             if state["exited"]:
                 print(f"{STRATEGY}: already exited")
@@ -242,7 +242,7 @@ class StraddleModels(IndiaSelfClosing):
 
         def close_all(halted):
             """Square up every model's portfolio, wait UNSUB_AFTER_S, unsubscribe them with the STRADDLE payload, and wait for the replies.
-            Wired by algo_closes_itself, so algo_stop(STRATEGY), straddle_models_stop() and the console's square-up-all all run THIS.
+            Wired by algo_closes_itself, so algo_stop(STRATEGY), nifty_straddle_stop() and the console's square-up-all all run THIS.
             The trail and the 15:20 timer are stopped either way: there is nothing left to trail."""
             if state["timer"] is not None:
                 state["timer"].cancel()
@@ -273,8 +273,8 @@ class StraddleModels(IndiaSelfClosing):
         self.bind(positions=lambda: {} if state["exited"] else dict(state["pfs"]), label=lambda m: f"model {m}", report=report,
                   headline=lambda: (f"{UNDERLYING} expiry {EXPIRYDATE}, future {FUTURETOKEN}, user {USER}, exit {EXIT_AT:%H:%M} IST, "
                                     f"{'EXITED' if state['exited'] else 'active'}"),
-                  exit=lambda underlying=None: straddle_models_exit(), close_all=close_all,
+                  exit=lambda underlying=None: nifty_straddle_exit(), close_all=close_all,
                   portfolios=lambda: [{"model": m, "pf": pf, "qty": MODELS[m]["QTY"], "m2m": state["m2m"].get(pf)} for m, pf in state["pfs"].items()])
 
 
-algo_start("straddle_models")
+algo_start("nifty_straddle")

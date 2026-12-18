@@ -56,17 +56,17 @@
 # MARGIN, not max loss: SPAN blocks about Rs 40,000 against a 100-point NIFTY vertical whose own worst case is about Rs 4,400.
 # One position at a time, so one lot of that margin funds the whole book.
 #
-# EVERYTHING is inside the class DipPut: pasting it starts it (its last line is algo_start("dipput")). Control it like every strategy:
-#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("dipput")   -- or dipput_status() / dipput_exit_all() / dipput_stop()
+# EVERYTHING is inside the class DipPut: pasting it starts it (its last line is algo_start("nifty_bull_put_spread")). Control it like every strategy:
+#   algo_status / algo_exit / algo_pause / algo_resume / algo_stop("nifty_bull_put_spread")   -- or nifty_bull_put_spread_status() / nifty_bull_put_spread_exit_all() / nifty_bull_put_spread_stop()
 #   stop closes every position with this strategy's own exit, waits for it, unsubscribes, then stops. The shared lifecycle is algo/strategies.py.
 # Positions are kept in the script only: if you stop it or Deephaven restarts while a position is open, it no longer knows about it (square it up from the operator UI).
 
 from algo.strategies import IndiaSelfClosing, strategy
 
 
-@strategy("dipput", market="india")
+@strategy("nifty_bull_put_spread", market="india")
 class DipPut(IndiaSelfClosing):
-    EXPORT = "dipput"
+    EXPORT = "nifty_bull_put_spread"
 
     def build(self):
         import math
@@ -87,9 +87,9 @@ class DipPut(IndiaSelfClosing):
         from algo.strategies import ptime as _ptime
 
         # =============================== USER INPUT ===============================
-        # Every value below is read from params.ini in this folder, section [dipput].
+        # Every value below is read from params.ini in this folder, section [nifty_bull_put_spread].
         # Change a number there, not here; this block only names what the script needs.
-        PARAMS_SECTION = "dipput"
+        PARAMS_SECTION = "nifty_bull_put_spread"
         P = self.P
 
         USER = P["USER"]
@@ -832,7 +832,7 @@ class DipPut(IndiaSelfClosing):
                   f"credit {pos['basis']:+.2f} (quoted {was:+.2f})")
             if pos["basis"] <= 0:
                 print(f"{name}: WARNING -- the spread opened for a DEBIT ({pos['basis']:+.2f}); the %-of-credit limits mean nothing. The "
-                      f"plugin keeps the quoted ones; consider dipput_exit_all().")
+                      f"plugin keeps the quoted ones; consider nifty_bull_put_spread_exit_all().")
                 return
             old = (pos["limit"], pos["target"])
             set_limits(pos)
@@ -939,4 +939,4 @@ class DipPut(IndiaSelfClosing):
         self.on_teardown(stop_listeners)
 
 
-algo_start("dipput")
+algo_start("nifty_bull_put_spread")
