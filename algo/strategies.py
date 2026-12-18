@@ -580,7 +580,7 @@ def _find(name) -> "Strategy | None":
 
 
 def algo_start(name=None, *args, send: bool = True, params: "str | None" = None, **overrides):
-    """Build and start a strategy: algo_start("dipput"). Reads its params.ini section, applies keyword overrides (USER=4 ...), starts it
+    """Build and start a strategy: algo_start("nifty_bull_put_spread"). Reads its params.ini section, applies keyword overrides (USER=4 ...), starts it
     and switches it ON (send=False starts it OFF). A running copy is stopped first. algo_start() lists the strategies that can be started.
     The low-level form algo_start(user, "name", pf_start=...) still registers a bare automation."""
     if name is None:
@@ -605,7 +605,7 @@ def algo_start(name=None, *args, send: bool = True, params: "str | None" = None,
 
 
 def algo_stop(name: "str | None" = None, unsubscribe: bool = True, wait_s: float = 10.0, pause: bool = True) -> None:
-    """Stop a strategy with its own close (algo_stop("dipput")), or every running strategy (algo_stop()). A bare automation (not a
+    """Stop a strategy with its own close (algo_stop("nifty_bull_put_spread")), or every running strategy (algo_stop()). A bare automation (not a
     strategy class) is stopped as before: pause, square up, unsubscribe, stop."""
     if name is None:
         for s in list(running().values()):
@@ -671,7 +671,7 @@ def algo_list() -> list:
 
 
 def algo_status(name: "str | None" = None) -> None:
-    """What is running (services and strategies), or one strategy in detail: algo_status("dipput")."""
+    """What is running (services and strategies), or one strategy in detail: algo_status("nifty_bull_put_spread")."""
     if name is None:
         current().status()
         reg = running()
@@ -727,8 +727,8 @@ def algo_counts(name: str) -> "dict | None":
 
 
 def algo_params(name: str, **changes) -> "dict | Strategy | None":
-    """Show a strategy's parameters: algo_params("dipput"). With changes, it is restarted with them -- only while it is flat, because a
-    restart closes what is open: algo_params("dipput", MAX_ENTRIES_PER_DAY=2)."""
+    """Show a strategy's parameters: algo_params("nifty_bull_put_spread"). With changes, it is restarted with them -- only while it is flat, because a
+    restart closes what is open: algo_params("nifty_bull_put_spread", MAX_ENTRIES_PER_DAY=2)."""
     s = _find(name)
     if s is None:
         print(f"algo_params: no strategy {name!r} running")
