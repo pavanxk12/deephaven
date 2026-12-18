@@ -396,6 +396,10 @@ class Strategy:
         try:
             self._stop()
         finally:
+            # whatever _stop did (an automation stop refuses with sending OFF, an exception), the listeners and timers go now: a
+            # strategy forgotten here with them still attached kept getting every tick, with nothing left that could stop them
+            self.cancel_timers()
+            self._run_teardown()
             self._forget()
             self._record("stopped")
 
