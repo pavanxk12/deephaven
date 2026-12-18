@@ -47,7 +47,7 @@ class App:
             old._teardown()
         plugin._bind(self)
         try:
-            plugin.start()
+            plugin._start()
         except Exception:
             plugin._teardown()
             raise

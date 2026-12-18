@@ -142,11 +142,23 @@ class Hub:
             self._keys = input_table(col_defs={"token": dtypes.int32}, key_cols="token")
             self._jobs = queue.Queue()
             threading.Thread(target=self._key_worker, name="hub-tick-keys", daemon=True).start()
-        ticks = self.feed.where_in(self._keys, "token").where("ltp > 0").view(list(self.columns))
+        try:
+            from deephaven.liveness_scope import LivenessScope
+            scope = LivenessScope()
+        except ImportError:                                # no Deephaven (tests)
+            scope = None
+        with (scope.open() if scope is not None else nullcontext()):
+            ticks = self.feed.where_in(self._keys, "token").where("ltp > 0").view(list(self.columns))
         if self._handle is not None:
             self._handle.stop()
         self._handle = listen(ticks, self._on_update)
         self._view = ticks                                 # keep the view alive
+        old, self._view_scope = getattr(self, "_view_scope", None), scope
+        if old is not None:                                # the view of the previous column set: no listener left on it, so let it go
+            try:
+                old.release()
+            except Exception:
+                pass
 
     def _track(self, sub: TickSubscription, tokens: list[int], on: bool) -> None:
         jobs = []
@@ -192,8 +204,12 @@ class Hub:
             try:
                 from deephaven import new_table
                 from deephaven.column import int_col
-                from algo.series.absolute import liveness_scope
-                with self.exec_ctx, liveness_scope():                 # the one-row table is released once the filter has it
+                try:
+                    from deephaven.liveness_scope import liveness_scope
+                    scope = liveness_scope()
+                except ImportError:                                   # no Deephaven (tests)
+                    scope = nullcontext()
+                with self.exec_ctx, scope:                            # the one-row table is released once the filter has it
                     (self._keys.add if on else self._keys.delete)(new_table([int_col("token", [token])]))
             except Exception as e:
                 print(f"hub: token {token} could not be {'added to' if on else 'removed from'} the tick filter ({e})")

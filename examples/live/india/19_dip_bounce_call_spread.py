@@ -453,7 +453,8 @@ class DipBounce(IndiaSelfClosing):
                 return None
             try:
                 from deephaven.pandas import to_pandas
-                with exec_ctx:
+                from deephaven.liveness_scope import liveness_scope
+                with exec_ctx, liveness_scope():
                     df = to_pandas(feed.where(f"token == {int(token)}").view(["ltp"]))
             except Exception as e:
                 print(f"{STRATEGY}: the feed price of token {token} could not be read ({e!r}); treated as 'no price yet'")

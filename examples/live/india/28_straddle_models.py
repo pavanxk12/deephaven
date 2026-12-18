@@ -232,6 +232,7 @@ class StraddleModels(IndiaSelfClosing):
 
         if state["pfs"] and M2M_TRIGGER is not None:
             threading.Thread(target=checker, name=f"{STRATEGY}-m2m", daemon=True).start()
+            self.on_teardown(state["stop"].set)      # also when the stop never reaches close_all (sending OFF): the checker must not outlive it
             print(f"{STRATEGY}: stepped trail -- at M2M {M2M_TRIGGER:,} the M2MLIMIT moves {M2MLIMIT:,} -> {limit_at(1):,}, and both "
                   f"move up {M2M_STEP:,} at every further step (checked every {CHECK_EVERY_S:g}s)")
 
