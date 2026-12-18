@@ -1211,6 +1211,13 @@ class ParquetSource:
 _NAME = re.compile(r"^[A-Za-z0-9&_.\- ]{1,40}$")
 
 
+def liveness_scope():
+    """Deephaven's liveness scope (imported here, so this module still loads without Deephaven). A table made inside it -- a where() on a live
+    table keeps ticking for as long as it is alive -- is released when the block ends; outside one it would live on in the session for good."""
+    from deephaven.liveness_scope import liveness_scope as scope
+    return scope()
+
+
 def size_cached(store: dict, lock, key, table, read):
     """read() for today's rows, remembered while the live table has not grown. `candles` only ever gets rows appended, so the same row count means the same rows: the calls that follow
     in one update cycle (every stock of a basket, open and VWAP) share ONE read. A table without a row count, or one that fails to give it, is read every time."""
@@ -1281,7 +1288,8 @@ def deephaven_readers(app):
                         return value[int(token)]
 
         def read():
-            df = to_pandas(table.where(f"token = {int(token)}").view(["Ts = epochSeconds(Minute)", "Open", "High", "Low", "Close", "Volume"]))
+            with liveness_scope():
+                df = to_pandas(table.where(f"token = {int(token)}").view(["Ts = epochSeconds(Minute)", "Open", "High", "Low", "Close", "Volume"]))
             if not len(df):
                 return None
             return (df["Ts"].to_numpy(dtype=np.int64), *(df[c].to_numpy(dtype=np.float64) for c in ("Open", "High", "Low", "Close", "Volume")))
@@ -1303,7 +1311,8 @@ def deephaven_readers(app):
                         return value[und]
 
         def read():
-            df = to_pandas(table.where(f"Symbol = `{und}`").view(["Expiry", "Time", col]))
+            with liveness_scope():
+                df = to_pandas(table.where(f"Symbol = `{und}`").view(["Expiry", "Time", col]))
             if not len(df):
                 return None
             expiry = df["Expiry"].astype(str).to_numpy()
@@ -1334,8 +1343,9 @@ def deephaven_readers(app):
         import pandas as pd
 
         def read():
-            keys = to_table(pd.DataFrame({"token": pd.Series(sorted(by_token), dtype="int64")}))
-            df = to_pandas(table.where_in(keys, "token").view(["token", "Ts = epochSeconds(Minute)", "Open", "High", "Low", "Close", "Volume"]))
+            with liveness_scope():
+                keys = to_table(pd.DataFrame({"token": pd.Series(sorted(by_token), dtype="int64")}))
+                df = to_pandas(table.where_in(keys, "token").view(["token", "Ts = epochSeconds(Minute)", "Open", "High", "Low", "Close", "Volume"]))
             got = {}
             for token, g in df.groupby("token"):
                 got[int(token)] = (g["Ts"].to_numpy(dtype=np.int64), *(g[c].to_numpy(dtype=np.float64) for c in ("Open", "High", "Low", "Close", "Volume")))
@@ -1360,8 +1370,9 @@ def deephaven_readers(app):
         import pandas as pd
 
         def read():
-            keys = to_table(pd.DataFrame({"Symbol": pd.Series(names, dtype="object")}))
-            df = to_pandas(table.where_in(keys, "Symbol").view(["Symbol", "Expiry", "Time", col]))
+            with liveness_scope():
+                keys = to_table(pd.DataFrame({"Symbol": pd.Series(names, dtype="object")}))
+                df = to_pandas(table.where_in(keys, "Symbol").view(["Symbol", "Expiry", "Time", col]))
             out = {}
             for und, g in df.groupby("Symbol"):
                 expiry = g["Expiry"].astype(str).to_numpy()
@@ -1384,7 +1395,8 @@ def deephaven_readers(app):
             return None
         try:
             from deephaven.pandas import to_pandas
-            df = to_pandas(table.where(f"Symbol == `{und}`").view(["Expiry"]).select_distinct(["Expiry"]))
+            with liveness_scope():
+                df = to_pandas(table.where(f"Symbol == `{und}`").view(["Expiry"]).select_distinct(["Expiry"]))
             vals = [str(x)[:10] for x in df["Expiry"].tolist() if x is not None and str(x) not in ("", "None", "NaT")]
             return date.fromisoformat(min(vals)) if vals else None
         except Exception:
