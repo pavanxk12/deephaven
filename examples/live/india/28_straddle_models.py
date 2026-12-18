@@ -184,7 +184,10 @@ class StraddleModels(IndiaSelfClosing):
             if trades is None or feed is None or not state["pfs"]:
                 return {}
             wire = {USER * PF_PER_USER + pf: pf for pf in state["pfs"].values()}
-            with exec_ctx:
+            from deephaven.liveness_scope import liveness_scope
+            # the scope releases the two filtered tables when the block ends: without it each check (every CHECK_EVERY_S) left two live,
+            # ticking where() tables on orders_trade and the feed behind, forever -- thousands a day, all updating and holding memory
+            with exec_ctx, liveness_scope():
                 df = to_pandas(trades.where([f"PF in {', '.join(str(w) for w in wire)}", "fill_quantity > 0"])
                                .view(["PF", "token", "buy_sell", "fill_quantity", "fill_price"]))
                 if df.empty:
