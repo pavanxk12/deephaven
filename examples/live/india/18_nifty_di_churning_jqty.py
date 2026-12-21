@@ -5,17 +5,27 @@
 #   BANDS: each band (e.g. "250": premium 250..300) has its own CE side and PE side (two portfolios) and its own churn values
 #   (ival / jval / sval / maxqty / ...). All bands follow the same signal; each band churns ONE option at a time.
 #
-#   ARM, every minute (a new candle of the future), in every band:
-#       di >= DI_HIGH  -> arm the band's CE side: the nearest-expiry CALL priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle
-#       di <= -DI_HIGH -> arm the band's PE side: the same for the PUT
+#   ARM, every minute (a new candle of the future), in every band (DI_SIDE = "AGAINST": fade the di, the default):
+#       di >= DI_HIGH  -> arm the band's PE side: the nearest-expiry PUT priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle
+#       di <= -DI_HIGH -> arm the band's CE side: the same for the CALL
 #       otherwise      -> nothing (an arm stays)
+#     DI_SIDE = "WITH" follows the di instead: di >= DI_HIGH -> CE, di <= -DI_HIGH -> PE.
 #     A future di for the OTHER side replaces the arm. A side that is running or winding down is not armed.
+#   FRESH (FRESH_LOOK > 0): a signal bar counts only if it comes out of nowhere -- none of the FRESH_LOOK future bars before it had a
+#     same-side di at or beyond FRESH_LEAN (di >= DI_HIGH needs all of them below +FRESH_LEAN; di <= -DI_HIGH all above -FRESH_LEAN).
+#     A di that has been leaning that way for a while is real pressure, and fading it is what lost. A skipped bar arms nothing and
+#     leaves an existing arm alone. FRESH_LOOK = 0: off, every signal bar counts.
 #     An arm waits at most ARM_MAX_BARS bars after the arming bar (only while its side still winds down); then forgotten.
 #   TRIGGER: right away, once the armed side is IDLE -> the band's other side, if running, is SQUARED UP, and this side is switched on.
 #   Only inside the entry window WINDOW_START..WINDOW_END (IST); at EXIT_AT every side is squared up and unsubscribed.
 #
+#   DYN_CHURN (ON = 1): at switch-on, ival / jval / sval come from the picked option's own recent movement instead of the band's CHURN:
+#       move = sum of (High - Low) of its candles in the last BARS minutes / BARS   (a minute with no candle counts as 0)
+#       ival = IVAL_X * move (at least MIN_IVAL), jval = JVAL_X * ival, sval = SVAL_X * ival (0 = the band's own sval); all to 0.05
+#     Fewer than MIN_BARS candles in that window -> the band's own CHURN values. Everything else (maxqty, jqty1, ...) stays the band's.
+#
 #   A side's life:
-#       IDLE    -> subscribe (T1 = the option) -> Pause -> apply CHURN -> UnPause                       -> ACTIVE
+#       IDLE    -> subscribe (T1 = the option) -> Pause -> apply CHURN (+ DYN_CHURN values) -> UnPause   -> ACTIVE
 #       ACTIVE  -> first fill on orders_trade: Pause -> apply stoploss = fill - SL_OFFSET -> UnPause     (still ACTIVE; no target price)
 #       ACTIVE  -> E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
 #       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once; 0 = never): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause (still ACTIVE)
@@ -37,6 +47,7 @@ class NiftyDiChurn(IndiaSelfClosing):
     def build(self):
         import re
         import threading
+        from collections import deque
         from datetime import datetime
 
         import pandas as pd
@@ -51,13 +62,22 @@ class NiftyDiChurn(IndiaSelfClosing):
         STRATEGY = P["STRATEGY"]
         PF_START = int(P["PF_START"])
         UNDERLYING = str(P["UNDERLYING"]).upper()
-        DI_HIGH = float(P["DI_HIGH"])                    # di >= DI_HIGH: CE side; di <= -DI_HIGH: PE side (every band)
+        DI_HIGH = float(P["DI_HIGH"])                    # |di| >= DI_HIGH arms a side in every band
+        DI_SIDE = str(P.get("DI_SIDE", "AGAINST")).upper()   # AGAINST: di >= DI_HIGH -> PE, <= -DI_HIGH -> CE; WITH: the reverse
         ARM_MAX_BARS = int(P["ARM_MAX_BARS"])            # an arm waits at most this many bars after the arming bar, then is forgotten
+        FRESH_LOOK = int(P.get("FRESH_LOOK", 0))         # a signal bar counts only if none of the FRESH_LOOK bars before it leaned the
+        FRESH_LEAN = float(P.get("FRESH_LEAN", 20))      # same way by FRESH_LEAN or more (0 = off); see FRESH above
         UNSUB_AFTER_S = float(P["UNSUB_AFTER_S"])        # after the side shows flat (E = X)
         HIT_MARKERS = [str(x).lower() for x in P["HIT_MARKERS"]]
         CHURN_COMMON = dict(P["CHURN_COMMON"])           # Churning fields every band shares (gtw, ranges, jqty2, maxprofit, maxloss)
         ENGINE = dict(P.get("ENGINE", {}))               # gtw (the server code) comes from here unless CHURN_COMMON has it
         MAXLOSS_AFTER_TRAIL = float(P["MAXLOSS_AFTER_TRAIL"])
+        DYN = dict(P.get("DYN_CHURN", {}))               # ival / jval / sval from the option's recent candle range; see above
+        DYN_ON = bool(int(DYN.get("ON", 0)))
+        DYN_BARS = int(DYN.get("BARS", 10))
+        DYN_IVAL_X, DYN_JVAL_X = float(DYN.get("IVAL_X", 0.75)), float(DYN.get("JVAL_X", 0.9))
+        DYN_SVAL_X, DYN_MIN_IVAL = float(DYN.get("SVAL_X", 0)), float(DYN.get("MIN_IVAL", 0.5))
+        DYN_MIN_BARS = int(DYN.get("MIN_BARS", 5))
         BANDS = {}                                       # "250" -> its settings; see params.ini BANDS
         for name, b in dict(P["BANDS"]).items():
             churn = dict(CHURN_COMMON, **dict(b["CHURN"]))
@@ -71,6 +91,14 @@ class NiftyDiChurn(IndiaSelfClosing):
         IST = self.tz
         if DI_HIGH <= 0 or not BANDS:
             raise ValueError("DI_HIGH must be above 0 and BANDS must name at least one band")
+        if DI_SIDE not in ("AGAINST", "WITH"):
+            raise ValueError(f"DI_SIDE must be AGAINST or WITH, not {DI_SIDE!r}")
+        UP_SIDE, DOWN_SIDE = ("PE", "CE") if DI_SIDE == "AGAINST" else ("CE", "PE")     # di >= DI_HIGH / di <= -DI_HIGH
+        if FRESH_LOOK < 0 or (FRESH_LOOK > 0 and not 0 < FRESH_LEAN <= DI_HIGH):
+            raise ValueError("FRESH_LOOK must be 0 (off) or more, and FRESH_LEAN above 0 and at most DI_HIGH")
+        if DYN_ON and not (DYN_BARS > 0 and DYN_IVAL_X > 0 and 0 < DYN_JVAL_X < 1 and DYN_SVAL_X >= 0 and DYN_MIN_IVAL > 0
+                           and 0 < DYN_MIN_BARS <= DYN_BARS):
+            raise ValueError("DYN_CHURN: BARS > 0, IVAL_X > 0, 0 < JVAL_X < 1, SVAL_X >= 0, MIN_IVAL > 0, 0 < MIN_BARS <= BARS")
 
         def svc():
             return current().get("nats") or NO_SERVICE
@@ -93,12 +121,17 @@ class NiftyDiChurn(IndiaSelfClosing):
         _, CE_TOKENS = chain("CE")
         WANTED = set(PE_TOKENS) | set(CE_TOKENS) | {FUTURE}
         print(f"{STRATEGY}: {UNDERLYING} future {FUTURE}, expiry {pd.Timestamp(EXPIRY):%Y-%m-%d}: {len(PE_TOKENS)} PE / {len(CE_TOKENS)} CE, "
-              f"user {USER}, di +-{DI_HIGH:g}, bands " + ", ".join(f"{b['lo']:g}-{b['hi']:g}" for b in BANDS.values()))
+              f"user {USER}, di +-{DI_HIGH:g} {DI_SIDE} (di >= {DI_HIGH:g} -> {UP_SIDE}, <= -{DI_HIGH:g} -> {DOWN_SIDE}), bands " + ", ".join(f"{b['lo']:g}-{b['hi']:g}" for b in BANDS.values())
+              + (f", dynamic ival {DYN_IVAL_X:g} x {DYN_BARS}-bar range, jval {DYN_JVAL_X:g} x ival, "
+                 f"sval {'band' if DYN_SVAL_X == 0 else format(DYN_SVAL_X, 'g') + ' x ival'}" if DYN_ON else ", fixed band ival / jval")
+              + (f", fresh only (no same-side di beyond +-{FRESH_LEAN:g} in the {FRESH_LOOK} bars before)" if FRESH_LOOK > 0 else ""))
 
         # ---- state: one entry per (band, side), keyed "250 CE" -----------------------------------------------------------------
         lock = threading.RLock()
         ltp = {}                                          # token -> last 1-minute close (rupees), from the candles
         BAR_NS = int(app.shared.get("candle_seconds", 60)) * 1_000_000_000      # one candle bar, in ns
+        ranges = {}                                       # token -> deque of (bar minute ns, High - Low), the last DYN_BARS + a few
+        newest = {"bar": None}                            # the latest candle minute seen (ns)
         KEYS = [f"{band} {side}" for band in BANDS for side in ("PE", "CE")]
         sides = {k: {"band": k.split()[0], "side": k.split()[1], "pf": None, "state": "IDLE", "token": None, "first_fill": None,
                      "why": "", "unsub_timer": None, "extra": {}, "bumped": False, "trailed": False,
@@ -106,6 +139,7 @@ class NiftyDiChurn(IndiaSelfClosing):
                  for k in KEYS}
         armed = {band: {"side": None, "token": None, "px": None, "since": None, "fut_di": None} for band in BANDS}
         last = {"di": None, "minute": None}
+        fut_hist = deque(maxlen=64)                       # (bar minute ns, di) of the future's recent candles, for FRESH
 
         def key(band, side):
             return f"{band} {side}"
@@ -157,12 +191,37 @@ class NiftyDiChurn(IndiaSelfClosing):
                     best = (t, px)
             return best
 
+        # ---- DYN_CHURN: ival / jval / sval from the option's recent candle range ----------------------------------------------
+        def tick(x):
+            return round(round(x * 20) / 20, 2)                      # 0.05 steps
+
+        def dyn_values(band, token):
+            """{} (the band's own CHURN values) or {"ival", "jval", "sval"} from the token's last DYN_BARS candles."""
+            if not DYN_ON or newest["bar"] is None:
+                return {}
+            since = newest["bar"] - DYN_BARS * BAR_NS
+            got = [r for t, r in ranges.get(token, ()) if t > since]
+            if len(got) < DYN_MIN_BARS:
+                print(f"{STRATEGY}: {band}: {m.symbol_of.get(token, token)} has {len(got)} candles in the last {DYN_BARS} min "
+                      f"(< {DYN_MIN_BARS}): the band's own ival / jval / sval")
+                return {}
+            mv = sum(got) / DYN_BARS
+            ival = max(tick(DYN_MIN_IVAL), tick(DYN_IVAL_X * mv))
+            jval = min(max(0.05, tick(DYN_JVAL_X * ival)), tick(ival - 0.05))
+            sval = tick(DYN_SVAL_X * ival) if DYN_SVAL_X > 0 else float(BANDS[band]["churn"].get("sval", 0))
+            if abs(sval - ival) < 1e-9:                              # the engine refuses sval == ival
+                sval = tick(sval + 0.05)
+            print(f"{STRATEGY}: {band}: {m.symbol_of.get(token, token)} avg range {mv:.2f} over {DYN_BARS} min "
+                  f"({len(got)} candles) -> ival {ival:g} jval {jval:g} sval {sval:g}")
+            return {"ival": ival, "jval": jval, "sval": sval}
+
         # ---- switching sides -----------------------------------------------------------------------------------------------
         def activate(k, token, px):
             s = sides[k]
             s.update(state="ACTIVE", token=token, first_fill=None, why="", extra={}, bumped=False, trailed=False)
             print(f"{STRATEGY}: {k} ON -- PF {s['pf']} token {token} ({m.symbol_of.get(token, token)}) at {px:g}")
-            body = payload(k, token)
+            s["extra"] = dyn_values(s["band"], token)                    # kept in every later apply (sl, jqty1, maxloss)
+            body = payload(k, token, **s["extra"])
             run_steps(k, f"{k} on", [("subscribe", "subscribe", body), ("pause", "pause_unpause", PAUSE),
                                      ("apply", "apply", body), ("unpause", "pause_unpause", UNPAUSE)])
 
@@ -238,10 +297,26 @@ class NiftyDiChurn(IndiaSelfClosing):
         def may_trade():
             return self.in_window() and self.may_enter() and self.sending
 
+        def leaning(di, minute):
+            """FRESH: the first of the FRESH_LOOK bars before `minute` whose di leaned the same way by FRESH_LEAN or more, as
+            (minute ns, di); None = the signal is fresh (or FRESH is off)."""
+            if FRESH_LOOK <= 0:
+                return None
+            since = minute - FRESH_LOOK * BAR_NS
+            for t, d in fut_hist:
+                if since <= t < minute and (d >= FRESH_LEAN if di > 0 else d <= -FRESH_LEAN):
+                    return t, d
+            return None
+
         def on_signal(di, minute):
             """The future's di: arm (or re-arm) the wanted side in every band."""
-            want = "CE" if di >= DI_HIGH else "PE" if di <= -DI_HIGH else None
+            want = UP_SIDE if di >= DI_HIGH else DOWN_SIDE if di <= -DI_HIGH else None
             if want is None or not may_trade():
+                return
+            lean = leaning(di, minute)
+            if lean is not None:
+                print(f"{STRATEGY}: future di {di:+.2f} not fresh -- the {pd.Timestamp(lean[0], tz='UTC').tz_convert(IST):%H:%M} bar "
+                      f"already had {lean[1]:+.2f}: no arm")
                 return
             with lock:
                 for band, a in armed.items():
@@ -278,18 +353,27 @@ class NiftyDiChurn(IndiaSelfClosing):
 
         # ---- the candles: prices of the chain, and di of the future once a minute ---------------------------------------
         def on_candle(update, is_replay):
-            ch = update.added(["token", "Close", "Minute", "di"])
+            ch = update.added(["token", "Close", "Minute", "di", "High", "Low"])
             if ch is None:
                 return
             di = fut_min = None
-            for tok, close, minute, d in zip(ch["token"], ch["Close"], ch["Minute"], ch["di"]):
+            for tok, close, minute, d, hi, lo in zip(ch["token"], ch["Close"], ch["Minute"], ch["di"], ch["High"], ch["Low"]):
                 tok = int(tok)
                 if tok not in WANTED:
                     continue
                 if close is not None and close > 0:
                     ltp[tok] = float(close)
+                if DYN_ON and tok != FUTURE and hi is not None and lo is not None and hi >= lo > 0 and minute is not None:
+                    t_ns = pd.Timestamp(minute).value
+                    q = ranges.get(tok)
+                    if q is None:
+                        q = ranges[tok] = deque(maxlen=DYN_BARS + 5)
+                    q.append((t_ns, float(hi) - float(lo)))
+                    if newest["bar"] is None or t_ns > newest["bar"]:
+                        newest["bar"] = t_ns
                 if tok == FUTURE and d is not None:
                     di, fut_min, last["minute"] = float(d), pd.Timestamp(minute).value, minute
+                    fut_hist.append((fut_min, di))                # every future bar (a replay too); FRESH looks only at earlier ones
             if di is not None:
                 last["di"] = di
                 with lock:                                       # a future bar past an arm's last bar: that arm is forgotten
@@ -434,10 +518,13 @@ class NiftyDiChurn(IndiaSelfClosing):
             for k, s in sides.items():
                 tok = s["token"]
                 print(f"   {k:<7} PF {s['pf']}  {s['state']:<8} token {tok or '-'} {m.symbol_of.get(tok, '') if tok else ''}"
-                      f"  first fill {s['first_fill'] if s['first_fill'] is not None else '-'}  {s['actpos']}  {s['why']}")
+                      f"  first fill {s['first_fill'] if s['first_fill'] is not None else '-'}  {s['actpos']}  {s['why']}"
+                      + (f"  ival {s['extra']['ival']:g} jval {s['extra']['jval']:g} sval {s['extra']['sval']:g}"
+                         if s["state"] != "IDLE" and "ival" in s["extra"] else ""))
 
         self.bind(positions=positions, leave=leave, release_all=release_all, report=report, label=lambda k: k,
-                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g}, bands {', '.join(BANDS)}, user {USER}",
+                  headline=lambda: f"{UNDERLYING} di +-{DI_HIGH:g} {DI_SIDE}{', fresh only' if FRESH_LOOK > 0 else ''}, "
+                                   f"bands {', '.join(BANDS)}, user {USER}",
                   portfolios=lambda: [{"position": k, "pf": s["pf"], "state": s["state"], "token": s["token"],
                                        "first_fill": s["first_fill"]} for k, s in sides.items()])
 
