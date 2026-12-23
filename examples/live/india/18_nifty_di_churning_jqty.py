@@ -4,9 +4,12 @@
 #
 #   BANDS: each band (e.g. "250": premium 250..300) has its own CE side and PE side (two portfolios) and its own churn values
 #   (ival / jval / sval / maxqty / ...). All bands follow the same signal; each band churns ONE option at a time.
+#   A band picks its option either by premium (MIN_PREMIUM .. MAX_PREMIUM) or by STRIKE: that many strikes from ATM (0 = ATM,
+#   1 = OTM1, -1 = ITM1; OTM is up for a CE, down for a PE). ATM = the strike whose CE and PE last closes are the closest.
+#   SL_X > 0: the stoploss is fill - SL_X x the switch-on's ival instead of fill - SL_OFFSET.
 #
 #   ARM, every minute (a new candle of the future), in every band (DI_SIDE = "AGAINST": fade the di, the default):
-#       di >= DI_HIGH  -> arm the band's PE side: the nearest-expiry PUT priced MIN_PREMIUM .. MAX_PREMIUM closest to the band's middle
+#       di >= DI_HIGH  -> arm the band's PE side: the nearest-expiry PUT the band picks (its premium range, or its STRIKE from ATM)
 #       di <= -DI_HIGH -> arm the band's CE side: the same for the CALL
 #       otherwise      -> nothing (an arm stays)
 #     DI_SIDE = "WITH" follows the di instead: di >= DI_HIGH -> CE, di <= -DI_HIGH -> PE.
@@ -26,7 +29,7 @@
 #
 #   A side's life:
 #       IDLE    -> subscribe (T1 = the option) -> Pause -> apply CHURN (+ DYN_CHURN values) -> UnPause   -> ACTIVE
-#       ACTIVE  -> first fill on orders_trade: Pause -> apply stoploss = fill - SL_OFFSET -> UnPause     (still ACTIVE; no target price)
+#       ACTIVE  -> first fill on orders_trade: Pause -> apply stoploss = fill - SL_OFFSET (or SL_X x ival) -> UnPause  (no target price)
 #       ACTIVE  -> E >= maxqty/2 - 1, flat or not (once): Pause -> apply jqty1 = JQTY1_AFTER_HALF -> UnPause (still ACTIVE)
 #       ACTIVE  -> curpnl >= M2M_TRAIL_AT (once; 0 = never): Pause -> apply maxloss = MAXLOSS_AFTER_TRAIL -> UnPause (still ACTIVE)
 #       ACTIVE  -> strategy_events shows one of HIT_MARKERS                                               -> WINDING
@@ -78,10 +81,15 @@ class NiftyDiChurn(IndiaSelfClosing):
         DYN_IVAL_X, DYN_JVAL_X = float(DYN.get("IVAL_X", 0.75)), float(DYN.get("JVAL_X", 0.9))
         DYN_SVAL_X, DYN_MIN_IVAL = float(DYN.get("SVAL_X", 0)), float(DYN.get("MIN_IVAL", 0.5))
         DYN_MIN_BARS = int(DYN.get("MIN_BARS", 5))
-        BANDS = {}                                       # "250" -> its settings; see params.ini BANDS
+        BANDS = {}                                       # "250" / "ATM" -> its settings; see params.ini BANDS
         for name, b in dict(P["BANDS"]).items():
             churn = dict(CHURN_COMMON, **dict(b["CHURN"]))
-            BANDS[str(name)] = dict(lo=float(b["MIN_PREMIUM"]), hi=float(b["MAX_PREMIUM"]), sl=float(b["SL_OFFSET"]),
+            strike = b.get("STRIKE")                     # strikes from ATM (- ITM, 0 ATM, + OTM) instead of a premium range
+            if " " in str(name) or (strike is None and ("MIN_PREMIUM" not in b or "MAX_PREMIUM" not in b)):
+                raise ValueError(f"band {name!r}: no spaces in its name, and either STRIKE or MIN_PREMIUM + MAX_PREMIUM")
+            BANDS[str(name)] = dict(lo=float(b.get("MIN_PREMIUM", 0)), hi=float(b.get("MAX_PREMIUM", 0)),
+                                    strike=None if strike is None else int(strike),
+                                    sl=float(b.get("SL_OFFSET", 0)), sl_x=float(b.get("SL_X", 0)),
                                     jqty_after=int(b["JQTY1_AFTER_HALF"]), trail_at=float(b.get("M2M_TRAIL_AT", 0)),
                                     churn=churn, maxqty=int(churn["maxqty"]), half=int(churn["maxqty"]) // 2 - 1)
         self.use(locals())
@@ -114,14 +122,22 @@ class NiftyDiChurn(IndiaSelfClosing):
             exps = sorted(e for e in m.expiries(UNDERLYING, ot) if pd.Timestamp(e).normalize() >= today)
             if not exps:
                 raise RuntimeError(f"{UNDERLYING}: no {ot} expiry today or later")
-            _, tokens = m.strikes(UNDERLYING, exps[0], ot)
-            return exps[0], [int(t) for t in tokens]
+            strikes, tokens = m.strikes(UNDERLYING, exps[0], ot)
+            return exps[0], [int(t) for t in tokens], {float(s): int(t) for s, t in zip(strikes, tokens)}
 
-        EXPIRY, PE_TOKENS = chain("PE")
-        _, CE_TOKENS = chain("CE")
+        EXPIRY, PE_TOKENS, PE_AT = chain("PE")
+        _, CE_TOKENS, CE_AT = chain("CE")
+        STRIKES = sorted(set(PE_AT) & set(CE_AT))         # strikes with both a CE and a PE: ATM and the STRIKE steps count on these
         WANTED = set(PE_TOKENS) | set(CE_TOKENS) | {FUTURE}
+
+        def band_text(b):
+            if b["strike"] is None:
+                return f"{b['lo']:g}-{b['hi']:g}"
+            return "ATM" if b["strike"] == 0 else f"{'OTM' if b['strike'] > 0 else 'ITM'}{abs(b['strike'])}"
+
         print(f"{STRATEGY}: {UNDERLYING} future {FUTURE}, expiry {pd.Timestamp(EXPIRY):%Y-%m-%d}: {len(PE_TOKENS)} PE / {len(CE_TOKENS)} CE, "
-              f"user {USER}, di +-{DI_HIGH:g} {DI_SIDE} (di >= {DI_HIGH:g} -> {UP_SIDE}, <= -{DI_HIGH:g} -> {DOWN_SIDE}), bands " + ", ".join(f"{b['lo']:g}-{b['hi']:g}" for b in BANDS.values())
+              f"user {USER}, di +-{DI_HIGH:g} {DI_SIDE} (di >= {DI_HIGH:g} -> {UP_SIDE}, <= -{DI_HIGH:g} -> {DOWN_SIDE}), bands "
+              + ", ".join(f"{band_text(b)}" + (f" (sl {b['sl_x']:g} x ival)" if b["sl_x"] > 0 else "") for b in BANDS.values())
               + (f", dynamic ival {DYN_IVAL_X:g} x {DYN_BARS}-bar range, jval {DYN_JVAL_X:g} x ival, "
                  f"sval {'band' if DYN_SVAL_X == 0 else format(DYN_SVAL_X, 'g') + ' x ival'}" if DYN_ON else ", fixed band ival / jval")
               + (f", fresh only (no same-side di beyond +-{FRESH_LEAN:g} in the {FRESH_LOOK} bars before)" if FRESH_LOOK > 0 else ""))
@@ -178,9 +194,29 @@ class NiftyDiChurn(IndiaSelfClosing):
             return svc().submit(pf, job, user=USER, client=STRATEGY, label=label)
 
         # ---- choosing the option -------------------------------------------------------------------------------------------
+        def atm():
+            """The strike whose CE and PE last closes are the closest (no future basis in it). None until both have prices."""
+            best = None
+            for k in STRIKES:
+                c, p = ltp.get(CE_AT[k]), ltp.get(PE_AT[k])
+                if c is not None and p is not None and (best is None or abs(c - p) < best[1]):
+                    best = (k, abs(c - p))
+            return None if best is None else best[0]
+
         def pick(band, side):
-            """The band's option of that side: priced lo <= px < hi, the closest to the band's middle. None if none qualifies yet."""
+            """The band's option of that side. STRIKE band: STRIKE strikes from ATM, OTM up for a CE and down for a PE (negative = ITM).
+            Premium band: priced lo <= px < hi, the closest to the band's middle. None if none qualifies yet."""
             B = BANDS[band]
+            if B["strike"] is not None:
+                a = atm()
+                if a is None:
+                    return None
+                i = STRIKES.index(a) + (B["strike"] if side == "CE" else -B["strike"])
+                if not 0 <= i < len(STRIKES):
+                    return None
+                t = (CE_AT if side == "CE" else PE_AT)[STRIKES[i]]
+                px = ltp.get(t)
+                return None if px is None else (t, px)
             aim = (B["lo"] + B["hi"]) / 2
             best = None
             for t in (PE_TOKENS if side == "PE" else CE_TOKENS):
@@ -329,7 +365,9 @@ class NiftyDiChurn(IndiaSelfClosing):
                     got = pick(band, want)
                     if got is None:
                         B = BANDS[band]
-                        print(f"{STRATEGY}: {band} {want}: future di {di:+.2f} but no option priced {B['lo']:g}-{B['hi']:g} yet")
+                        print(f"{STRATEGY}: {band} {want}: future di {di:+.2f} but " +
+                              (f"no {band_text(B)} option with a price yet (ATM {atm()})" if B["strike"] is not None
+                               else f"no option priced {B['lo']:g}-{B['hi']:g} yet"))
                         continue
                     a.update(side=want, token=got[0], px=got[1], since=minute, fut_di=di)
                     print(f"{STRATEGY}: {band} {want} ARMED by future di {di:+.2f} -- {m.symbol_of.get(got[0], got[0])} at {got[1]:g}")
@@ -463,9 +501,15 @@ class NiftyDiChurn(IndiaSelfClosing):
                     div = m.divisor_of.get(int(tok)) or app.market.price_div
                     fill = round(float(price) / div, 2)
                     s["first_fill"] = fill
-                    off = BANDS[s["band"]]["sl"]
+                    B = BANDS[s["band"]]
+                    if B["sl_x"] > 0:                                           # SL_X: SL_X x this switch-on's ival (dynamic or the band's)
+                        iv = float(s["extra"].get("ival", B["churn"].get("ival", 0)))
+                        off = tick(B["sl_x"] * iv)
+                    else:
+                        off = B["sl"]
                     sl = round(fill - off, 2) if off > 0 else 0.0               # 0 = no stoploss price
-                    print(f"{STRATEGY}: {k} PF {s['pf']} first fill {fill:g} -> stoploss {sl:g}")
+                    print(f"{STRATEGY}: {k} PF {s['pf']} first fill {fill:g} -> stoploss {sl:g}"
+                          + (f" ({B['sl_x']:g} x ival {iv:g})" if B["sl_x"] > 0 else ""))
                     change(k, "sl", stoploss=sl)
 
         # ---- start ------------------------------------------------------------------------------------------------------
