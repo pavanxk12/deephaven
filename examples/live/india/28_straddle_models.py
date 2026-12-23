@@ -14,8 +14,11 @@
 #   EXPIRYDATE   NIFTY's nearest option expiry from the master (today or later), as YYYYMMDD.
 #   FUTURETOKEN  NIFTY's nearest future (not expired) from the master.
 #
-# Start: algo_start("nifty_straddle"). Then algo_status / algo_exit (square up + unsubscribe now) / algo_stop("nifty_straddle"),
+# Start: algo_start("nifty_straddle"). Then algo_status / algo_exit (squareup ONLY: the portfolios stay subscribed) /
+# algo_stop("nifty_straddle") (squareup, then unsubscribe UNSUB_AFTER_S later, then stop),
 # or nifty_straddle_status() / nifty_straddle_exit_all() / nifty_straddle_stop().
+# algo_pause("nifty_straddle") sends Pause to every model's portfolio, algo_resume("nifty_straddle") UnPause. While paused, a trail
+# step still moves the M2MLIMIT (Pause -> apply) but does not UnPause.
 
 from algo.strategies import IndiaSelfClosing, strategy
 
@@ -23,6 +26,20 @@ from algo.strategies import IndiaSelfClosing, strategy
 @strategy("nifty_straddle", market="india")
 class StraddleModels(IndiaSelfClosing):
     EXPORT = "nifty_straddle"
+
+    # The engine's STRADDLE module trades by itself, so the base pause (a "no new entries" flag) would change nothing here:
+    # algo_pause / algo_resume also send Pause / UnPause to every model's portfolio.
+    def pause(self) -> None:
+        super().pause()
+        fn = getattr(self, "_engine_pause", None)
+        if fn is not None:
+            fn(True)
+
+    def resume(self) -> None:
+        super().resume()
+        fn = getattr(self, "_engine_pause", None)
+        if fn is not None:
+            fn(False)
 
     def build(self):
         import threading
@@ -66,11 +83,33 @@ class StraddleModels(IndiaSelfClosing):
 
         from contextlib import nullcontext
         from algo.core.config import PF_PER_USER                            # orders_trade's PF is wire-level: USER * PF_PER_USER + the book's pf
-        try:
-            from deephaven.execution_context import get_exec_ctx
-            exec_ctx = get_exec_ctx()                                       # the checker thread has none of its own and reads tables
-        except Exception:
-            exec_ctx = nullcontext()
+        # The checker thread has no Deephaven context of its own and reads tables, so it borrows one. A context whose query scope is
+        # Deephaven's empty default ("poisoned") fails every where() with ExecutionContextRegistrationException -- that is what a
+        # stop / start showed. So a context is only used after checking it has a real query scope: the one this start runs in, else the
+        # session's (saved by connect() at every paste); the thread checks again at every read and says once which one it fell back to.
+        def ctx_ok(c):
+            try:
+                return "Poisoned" not in str(c.j_exec_ctx.getQueryScope().getClass().getName())
+            except Exception:
+                return False
+
+        def pick_ctx(*first):
+            try:
+                from deephaven.execution_context import get_exec_ctx
+            except Exception:
+                return first[0] if first else nullcontext()                 # no Deephaven (tests)
+            try:
+                here = get_exec_ctx()
+            except Exception:
+                here = None
+            for c in (*first, here, getattr(current(), "ctx", None)):
+                if c is not None and ctx_ok(c):
+                    return c
+            return None
+
+        exec_ctx = pick_ctx()
+        if exec_ctx is None:
+            print(f"{STRATEGY}: WARNING no Deephaven context with a query scope at start -- the M2M check will look for one at every read")
 
         if not MODELS or any(int(m.get("QTY", 0)) < 1 for m in MODELS.values()):
             raise ValueError("MODELS needs at least one model, each with QTY of 1 or more")
@@ -95,7 +134,9 @@ class StraddleModels(IndiaSelfClosing):
         print(f"{STRATEGY}: {UNDERLYING} expiry {EXPIRYDATE}, future token {FUTURETOKEN}, user {USER}, models {list(MODELS)}")
 
         state = {"pfs": {}, "steps": {}, "exited": False, "timer": None,   # model -> pf ; pf -> list of step results
-                 "m2m": {}, "level": {}, "stop": threading.Event()}       # pf -> last M2M ; pf -> steps taken (0 = still on M2MLIMIT)
+                 "m2m": {}, "level": {}, "stop": threading.Event(),       # pf -> last M2M ; pf -> steps taken (0 = still on M2MLIMIT)
+                 "paused": False,                                         # algo_pause: every portfolio paused on the engine by hand
+                 "squared": False}                                        # algo_exit sent squareup (the portfolios stay subscribed)
 
         def sub_payload(model, qty):
             return {"QTY": int(qty), "MODEL": str(model), "ALGOID": str(ENGINE["ALGOID"]), "ACCOUNT": str(ENGINE.get("ACCOUNT", "")),
@@ -112,7 +153,8 @@ class StraddleModels(IndiaSelfClosing):
 
         def activate(model, pf, qty, trail_limit=None):
             """subscribe -> Pause -> apply -> UnPause on one portfolio's lane; stops at the first step that is not ok.
-            trail_limit given: Pause -> apply (M2MLIMIT = trail_limit) -> UnPause, no subscribe."""
+            trail_limit given: Pause -> apply (M2MLIMIT = trail_limit) -> UnPause, no subscribe. While paused by hand (algo_pause) the
+            trail leaves out the UnPause: the new limit is set and the portfolio stays paused until algo_resume."""
             steps = state["steps"].setdefault(pf, [])
             trail = trail_limit is not None
             seq = ((("subscribe", "subscribe", sub_payload(model, qty)),) if not trail else ()) + (
@@ -121,7 +163,11 @@ class StraddleModels(IndiaSelfClosing):
                    ("unpause", "pause_unpause", UNPAUSE))
 
             async def job(call):
+                r = None
                 for name, cmd, payload in seq:
+                    if trail and name == "unpause" and state["paused"]:     # looked at when the step runs, not when it was queued
+                        print(f"{STRATEGY}: model {model} PF {pf} stays paused (algo_pause) -- no unpause after the trail")
+                        continue
                     r = await call(cmd, payload)
                     ok = bool(getattr(r, "ok", False))
                     steps.append((name, ok))
@@ -130,6 +176,27 @@ class StraddleModels(IndiaSelfClosing):
                         return r
                 return r
             return svc().submit(pf, job, user=USER, client=STRATEGY, label=f"model{model}")
+
+        def engine_pause(on):
+            """algo_pause (on=True) / algo_resume (on=False): Pause / UnPause every model's portfolio on the engine. Each goes on its
+            portfolio's own lane, so it runs after any step already queued there (a trail's Pause -> apply -> UnPause)."""
+            state["paused"] = on
+            what, payload = ("pause", PAUSE) if on else ("unpause", UNPAUSE)
+            if state["exited"] or not state["pfs"]:
+                print(f"{STRATEGY}: no portfolio to {what} (exited or none switched on)")
+                return
+            for model, pf in state["pfs"].items():
+                print(f"{STRATEGY}: model {model} PF {pf}: {what}")
+
+                async def job(call, m=model, p=pf):
+                    r = await call("pause_unpause", payload)
+                    ok = bool(getattr(r, "ok", False))
+                    state["steps"].setdefault(p, []).append((what, ok))
+                    print(f"{STRATEGY}: model {m} PF {p} {what} {'ok' if ok else 'FAILED: ' + str(getattr(r, 'status', r))}")
+                    return r
+                svc().submit(pf, job, user=USER, client=STRATEGY, label=f"model{model}")
+
+        self._engine_pause = engine_pause
 
         # ---- start ------------------------------------------------------------------------------------------------------
         nats_connect(user=USER, client=STRATEGY)
@@ -152,26 +219,25 @@ class StraddleModels(IndiaSelfClosing):
                 activate(model, a["pf"], cfg["QTY"])
 
         # ---- exit -------------------------------------------------------------------------------------------------------
-        def nifty_straddle_exit():
-            """Square up every model's portfolio now, then unsubscribe each UNSUB_AFTER_S later."""
-            if state["exited"]:
-                print(f"{STRATEGY}: already exited")
-                return
-            state["exited"] = True
+        def squareup_all():
+            """algo_exit / the console's square-up-all / nifty_straddle_exit_all(): squareup to every model's portfolio, NOTHING else.
+            The portfolios stay subscribed and the strategy stays active (pause / resume and the trail still reach them); only
+            algo_stop / EXIT_AT unsubscribes. Returns [(model, pf, "squareup", future)]."""
+            if state["exited"] or not state["pfs"]:
+                print(f"{STRATEGY}: no portfolio to square up (stopped or none switched on)")
+                return []
+            state["squared"] = True
+            futs = []
             for model, pf in state["pfs"].items():
-                qty = MODELS[model]["QTY"]
-                print(f"{STRATEGY}: model {model} PF {pf}: squareup")
-                svc().squareup(pf, user=USER, client=STRATEGY).add_done_callback(
-                    lambda f, m=model, p=pf: print(f"{STRATEGY}: model {m} PF {p} squareup "
-                                                   f"{'ok' if getattr(f.result(), 'ok', False) else 'FAILED'}"))
+                print(f"{STRATEGY}: model {model} PF {pf}: squareup (stays subscribed)")
+                futs.append((model, pf, "squareup", svc().squareup(pf, user=USER, client=STRATEGY)))
+            return futs
 
-                def unsub(m=model, p=pf, q=qty):
-                    svc().send(p, "unsubscribe", sub_payload(m, q), user=USER, client=STRATEGY).add_done_callback(
-                        lambda f: print(f"{STRATEGY}: model {m} PF {p} unsubscribe {'ok' if getattr(f.result(), 'ok', False) else 'FAILED'}"))
-                t = threading.Timer(UNSUB_AFTER_S, unsub)
-                t.daemon = True
-                t.start()
-            print(f"{STRATEGY}: squared up; unsubscribing in {UNSUB_AFTER_S:g}s")
+        def nifty_straddle_exit():
+            """Square up every model's portfolio now; no unsubscribe (algo_stop / EXIT_AT do that)."""
+            for model, pf, what, f in squareup_all():
+                f.add_done_callback(lambda f, m=model, p=pf: print(f"{STRATEGY}: model {m} PF {p} squareup "
+                                                                    f"{'ok' if getattr(f.result(), 'ok', False) else 'FAILED'}"))
 
         # ---- M2M trigger -> trail ---------------------------------------------------------------------------------------
         def pf_m2m():
@@ -184,10 +250,16 @@ class StraddleModels(IndiaSelfClosing):
             if trades is None or feed is None or not state["pfs"]:
                 return {}
             wire = {USER * PF_PER_USER + pf: pf for pf in state["pfs"].values()}
+            ctx = pick_ctx(exec_ctx) if exec_ctx is not None else pick_ctx()
+            if ctx is None:
+                raise RuntimeError("no Deephaven context with a query scope (neither the start's nor the session's)")
+            if ctx is not exec_ctx and not state.get("ctx_said"):
+                state["ctx_said"] = True
+                print(f"{STRATEGY}: M2M check: the context saved at start has no query scope -- using the session's from now on")
             from deephaven.liveness_scope import liveness_scope
             # the scope releases the two filtered tables when the block ends: without it each check (every CHECK_EVERY_S) left two live,
             # ticking where() tables on orders_trade and the feed behind, forever -- thousands a day, all updating and holding memory
-            with exec_ctx, liveness_scope():
+            with ctx, liveness_scope():
                 df = to_pandas(trades.where([f"PF in {', '.join(str(w) for w in wire)}", "fill_quantity > 0"])
                                .view(["PF", "token", "buy_sell", "fill_quantity", "fill_price"]))
                 if df.empty:
@@ -245,9 +317,14 @@ class StraddleModels(IndiaSelfClosing):
                       + (f"  next trigger {trigger_at(state['level'].get(pf, 0))}" if M2M_STEP else "") + f"  {steps}")
 
         def close_all(halted):
-            """Square up every model's portfolio, wait UNSUB_AFTER_S, unsubscribe them with the STRADDLE payload, and wait for the replies.
-            Wired by algo_closes_itself, so algo_stop(STRATEGY), nifty_straddle_stop() and the console's square-up-all all run THIS.
-            The trail and the 15:20 timer are stopped either way: there is nothing left to trail."""
+            """Wired by algo_closes_itself.
+            halted False -- algo_exit / the console's square-up-all: squareup only (squareup_all), wait for the replies; the portfolios
+                            stay subscribed and the trail keeps running.
+            halted True  -- algo_stop / nifty_straddle_stop() / EXIT_AT: squareup, wait UNSUB_AFTER_S, unsubscribe with the STRADDLE
+                            payload, wait for the replies; the trail is stopped. Also after an earlier squareup-only exit."""
+            if not halted:
+                _report(squareup_all())
+                return
             if state["timer"] is not None:
                 state["timer"].cancel()
             state["stop"].set()
@@ -276,7 +353,8 @@ class StraddleModels(IndiaSelfClosing):
 
         self.bind(positions=lambda: {} if state["exited"] else dict(state["pfs"]), label=lambda m: f"model {m}", report=report,
                   headline=lambda: (f"{UNDERLYING} expiry {EXPIRYDATE}, future {FUTURETOKEN}, user {USER}, exit {EXIT_AT:%H:%M} IST, "
-                                    f"{'EXITED' if state['exited'] else 'active'}"),
+                                    f"{'EXITED' if state['exited'] else 'active'}"
+                                    + (", squared up (still subscribed)" if state["squared"] and not state["exited"] else "")),
                   exit=lambda underlying=None: nifty_straddle_exit(), close_all=close_all,
                   portfolios=lambda: [{"model": m, "pf": pf, "qty": MODELS[m]["QTY"], "m2m": state["m2m"].get(pf)} for m, pf in state["pfs"].items()])
 
