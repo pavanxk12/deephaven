@@ -9,13 +9,13 @@
 #       3. apply       {EXPIRYDATE, QTY, M2MLIMIT, TURNOVERLIMIT}
 #       4. UnPause
 #      run back to back on that portfolio's lane, each step only after the previous one was ACKed ok.
-#   At EXIT_AT (15:20 IST): squareup every portfolio, then unsubscribe it UNSUB_AFTER_S later (the engine closes first).
+#   At EXIT_AT (15:20 IST): Pause + squareup every portfolio, then unsubscribe it UNSUB_AFTER_S later (the engine closes first).
 #
 #   EXPIRYDATE   NIFTY's nearest option expiry from the master (today or later), as YYYYMMDD.
 #   FUTURETOKEN  NIFTY's nearest future (not expired) from the master.
 #
 # Start: algo_start("nifty_straddle"). Then algo_status / algo_exit (squareup ONLY: the portfolios stay subscribed) /
-# algo_stop("nifty_straddle") (squareup, then unsubscribe UNSUB_AFTER_S later, then stop),
+# algo_stop("nifty_straddle") (Pause + squareup, then unsubscribe UNSUB_AFTER_S later, then stop),
 # or nifty_straddle_status() / nifty_straddle_exit_all() / nifty_straddle_stop().
 # algo_pause("nifty_straddle") sends Pause to every model's portfolio, algo_resume("nifty_straddle") UnPause. While paused, a trail
 # step still moves the M2MLIMIT (Pause -> apply) but does not UnPause.
@@ -320,7 +320,7 @@ class StraddleModels(IndiaSelfClosing):
             """Wired by algo_closes_itself.
             halted False -- algo_exit / the console's square-up-all: squareup only (squareup_all), wait for the replies; the portfolios
                             stay subscribed and the trail keeps running.
-            halted True  -- algo_stop / nifty_straddle_stop() / EXIT_AT: squareup, wait UNSUB_AFTER_S, unsubscribe with the STRADDLE
+            halted True  -- algo_stop / nifty_straddle_stop() / EXIT_AT: Pause + squareup, wait UNSUB_AFTER_S, unsubscribe with the STRADDLE
                             payload, wait for the replies; the trail is stopped. Also after an earlier squareup-only exit."""
             if not halted:
                 _report(squareup_all())
@@ -332,8 +332,9 @@ class StraddleModels(IndiaSelfClosing):
                 return
             state["exited"] = True
             futs = []
-            for model, pf in state["pfs"].items():
-                print(f"{STRATEGY}: model {model} PF {pf}: squareup")
+            for model, pf in state["pfs"].items():                         # Pause first (same lane, runs before the squareup):
+                print(f"{STRATEGY}: model {model} PF {pf}: pause, then squareup")  # the module takes no new entry while it closes
+                futs.append((model, pf, "pause", svc().send(pf, "pause_unpause", PAUSE, user=USER, client=STRATEGY)))
                 futs.append((model, pf, "squareup", svc().squareup(pf, user=USER, client=STRATEGY)))
             _report(futs)
             print(f"{STRATEGY}: squared up; unsubscribing in {UNSUB_AFTER_S:g}s")

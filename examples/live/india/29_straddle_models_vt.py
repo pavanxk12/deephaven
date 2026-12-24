@@ -8,7 +8,7 @@
 #       3. apply       {EXPIRYDATE, QTY, M2MLIMIT, TURNOVERLIMIT}
 #       4. UnPause
 #      run back to back on that portfolio's lane, each step only after the previous one was ACKed ok.
-#   At EXIT_AT (15:20 IST): squareup every portfolio, then unsubscribe it UNSUB_AFTER_S later (the engine closes first).
+#   At EXIT_AT (15:20 IST): Pause + squareup every portfolio, then unsubscribe it UNSUB_AFTER_S later (the engine closes first).
 #
 #   VT PAUSE: a listener on `straddle_series` (one row a minute per series) reads the VT of each new NIFTY row of EXPIRYDATE.
 #     If the table is not there yet at start, it is looked for every CHECK_EVERY_S until it is, then followed (also across a restart).
@@ -22,7 +22,7 @@
 #   FUTURETOKEN  NIFTY's nearest future (not expired) from the master.
 #
 # Start: algo_start("nifty_straddle_vt"). Then algo_status / algo_exit (squareup ONLY: the portfolios stay subscribed) /
-# algo_stop("nifty_straddle_vt") (squareup, then unsubscribe UNSUB_AFTER_S later, then stop),
+# algo_stop("nifty_straddle_vt") (Pause + squareup, then unsubscribe UNSUB_AFTER_S later, then stop),
 # or nifty_straddle_vt_status() / nifty_straddle_vt_exit_all() / nifty_straddle_vt_stop().
 # algo_pause("nifty_straddle_vt") pauses every model's portfolio by hand, algo_resume("nifty_straddle_vt") lets go of that hand pause.
 # A portfolio is unpaused only when NEITHER holds it (no hand pause, and VT not in its pause): a resume while VT is high keeps it paused,
@@ -460,7 +460,7 @@ class StraddleModelsVt(IndiaSelfClosing):
             """Wired by algo_closes_itself.
             halted False -- algo_exit / the console's square-up-all: squareup only (squareup_all), wait for the replies; the portfolios
                             stay subscribed and the checks (trail and VT) keep running.
-            halted True  -- algo_stop / nifty_straddle_vt_stop() / EXIT_AT: squareup, wait UNSUB_AFTER_S, unsubscribe with the STRADDLE
+            halted True  -- algo_stop / nifty_straddle_vt_stop() / EXIT_AT: Pause + squareup, wait UNSUB_AFTER_S, unsubscribe with the STRADDLE
                             payload, wait for the replies; the checks are stopped. Also after an earlier squareup-only exit."""
             if not halted:
                 _report(squareup_all())
@@ -472,8 +472,9 @@ class StraddleModelsVt(IndiaSelfClosing):
                 return
             state["exited"] = True
             futs = []
-            for model, pf in state["pfs"].items():
-                print(f"{STRATEGY}: model {model} PF {pf}: squareup")
+            for model, pf in state["pfs"].items():                         # Pause first (same lane, runs before the squareup):
+                print(f"{STRATEGY}: model {model} PF {pf}: pause, then squareup")  # the module takes no new entry while it closes
+                futs.append((model, pf, "pause", svc().send(pf, "pause_unpause", PAUSE, user=USER, client=STRATEGY)))
                 futs.append((model, pf, "squareup", svc().squareup(pf, user=USER, client=STRATEGY)))
             _report(futs)
             print(f"{STRATEGY}: squared up; unsubscribing in {UNSUB_AFTER_S:g}s")
