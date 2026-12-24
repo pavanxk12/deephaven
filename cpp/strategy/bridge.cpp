@@ -123,14 +123,19 @@ std::optional<int64_t> Bridge::user() const {
     return book_ ? book_->userId() : std::nullopt;
 }
 
+// As bridge.subscribed_option: the CONFIRMED state decides (an unsubscribe someone else sent, or the strategy's own release,
+// means there is nothing left to unsubscribe). Only a portfolio with no confirmed state yet falls back to the book.
 std::optional<int64_t> Bridge::subscribedToken(int64_t pf) const {
+    if (nats_) {
+        if (auto st = nats_->pfState(pf, user())) {
+            if (st->subscribed && st->pf_token) return st->pf_token;
+            return std::nullopt;
+        }
+    }
     if (book_) {
         auto it = book_->subscribed.find(pf);
         if (it != book_->subscribed.end()) return it->second;
     }
-    if (!nats_) return std::nullopt;
-    auto st = nats_->pfState(pf, user());
-    if (st && st->subscribed && st->pf_token) return st->pf_token;
     return std::nullopt;
 }
 

@@ -200,6 +200,109 @@ void AlgoControl::onStop(const std::string& strategy, std::function<void()> fn) 
     if (Run* run = find(strategy)) run->on_stop.push_back(std::move(fn));
 }
 
+// ---- the book ---------------------------------------------------------------------------------------------------------
+int64_t AlgoControl::bookKey(int64_t instrument, int slot) {
+    if (slot < 0 || slot >= kSlotStep)
+        throw std::invalid_argument("slot must be 0 to " + std::to_string(kSlotStep - 1) + ", got " + std::to_string(slot));
+    return slot == 0 ? instrument : instrument * kSlotStep + slot;
+}
+
+int64_t AlgoControl::trackId(Run& run, int64_t instrument, int slot) {
+    const int64_t id = bookKey(instrument, slot);
+    if (run.ids.emplace(id, std::make_pair(instrument, slot)).second) run.book->track({id});
+    return id;
+}
+
+void AlgoControl::pfTrack(const std::string& strategy, const std::vector<int64_t>& instruments, int slots) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(strategy, "pf_track");
+    if (!run) return;
+    for (int64_t i : instruments)
+        for (int k = 0; k < slots; ++k) trackId(*run, i, k);
+}
+
+std::optional<PfAssignment> AlgoControl::pfAssign(const std::string& strategy, int64_t instrument, int64_t option,
+                                                  const std::string& name, int slot) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(strategy, "pf_assign");
+    if (!run) return std::nullopt;
+    if (!run->bridge->sending()) return std::nullopt;                       // [OFF]: no number is used up
+    const int64_t id = trackId(*run, instrument, slot);
+    if (auto it = run->book->allow.find(id); it != run->book->allow.end() && !it->second) return std::nullopt;   // unticked
+    auto a = run->book->assign(id, option, name.empty() ? std::to_string(instrument) : name, run->name);
+    return PfAssignment{run->name, a.pf, instrument, option, slot, a.old_pf, a.created};
+}
+
+bool AlgoControl::pfActivate(const PfAssignment& a, const std::string& leg, const Payload& params) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(a.strategy, "pf_activate");
+    if (!run) return false;
+    const int64_t id = bookKey(a.instrument, a.slot);
+    Portfolios& st = *run->book;
+    std::optional<std::string> prev_leg;
+    std::optional<int64_t> prev_opt;
+    if (auto it = st.live.find(id); it != st.live.end()) prev_leg = it->second;
+    if (auto it = st.pf_token_of.find(id); it != st.pf_token_of.end()) prev_opt = it->second;
+    st.setLive(id, leg, a.option);                                             // marked now so the same thing is not queued twice
+    const bool queued = run->bridge->swap(a.pf, id, a.option, params, prev_leg, prev_opt, a.old_pf);
+    if (!queued) st.setLive(id, prev_leg, prev_opt);
+    return queued;
+}
+
+std::optional<std::string> AlgoControl::pfLeg(const std::string& strategy, int64_t instrument, int slot) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(strategy, "pf_leg");
+    if (!run) return std::nullopt;
+    auto it = run->book->live.find(trackId(*run, instrument, slot));
+    return it == run->book->live.end() ? std::nullopt : it->second;
+}
+
+void AlgoControl::pfMark(const std::string& strategy, int64_t instrument, std::optional<std::string> leg,
+                         std::optional<int64_t> option, int slot) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    if (Run* run = need(strategy, "pf_mark")) run->book->setLive(trackId(*run, instrument, slot), std::move(leg), option);
+}
+
+bool AlgoControl::pfAllowed(const std::string& strategy, int64_t instrument, int slot) const {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(strategy, "pf_allowed");
+    if (!run) return true;
+    auto it = run->book->allow.find(bookKey(instrument, slot));
+    return it == run->book->allow.end() || it->second;
+}
+
+bool AlgoControl::pfCooling(const std::string& strategy, int64_t instrument, double seconds, int slot) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Run* run = need(strategy, "pf_cooling");
+    if (!run || seconds == 0) return false;
+    const double now = clock_ ? clock_() : std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    auto it = run->book->last_fail.find(trackId(*run, instrument, slot));
+    return now - (it == run->book->last_fail.end() ? 0.0 : it->second) < seconds;
+}
+
+std::vector<PfRow> AlgoControl::algoPortfolios(const std::string& strategy) const {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    std::vector<PfRow> rows;
+    Run* run = need(strategy, "algo_portfolios");
+    if (!run) return rows;
+    const Portfolios& st = *run->book;
+    for (const auto& [id, pf] : st.currentPfMap()) {
+        auto known = run->ids.find(id);
+        if (known == run->ids.end()) continue;                                 // only the ids this run follows
+        PfRow r;
+        r.pf = pf; r.instrument = known->second.first; r.slot = known->second.second;
+        if (auto it = st.subscribed.find(pf); it != st.subscribed.end()) r.option = it->second;
+        if (auto it = st.live.find(id); it != st.live.end()) r.leg = it->second;
+        if (auto it = st.caps.find(pf); it != st.caps.end()) r.cap = it->second;
+        r.paused = st.paused.count(pf) != 0;
+        if (registry_) if (auto rec = registry_->get(run->user, pf)) { r.name = rec->name; r.algo = rec->algo; }
+        rows.push_back(std::move(r));
+    }
+    std::sort(rows.begin(), rows.end(), [](const PfRow& a, const PfRow& b) { return a.pf < b.pf; });
+    if (rows.empty()) out(strategy + ": no portfolios yet");
+    return rows;
+}
+
 // ---- lookups --------------------------------------------------------------------------------------------------------
 bool AlgoControl::running(const std::string& strategy) const { return find(strategy) != nullptr; }
 

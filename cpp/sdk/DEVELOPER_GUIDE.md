@@ -1,6 +1,6 @@
 # algod: Strategy Plugin Developer Guide
 
-**SDK version:** 3 (`ALGO_SDK_API_VERSION`)
+**SDK version:** 4 (`ALGO_SDK_API_VERSION`)
 **Audience:** quant developers writing signal strategies for algod, the C++ port of the Deephaven `algo` stack
 **Headers:** `sdk/AlgoSDK.h` (the interface, the only one you need) and `sdk/AlgoUtil.h` (optional helpers)
 
@@ -126,7 +126,8 @@ private:
 // Required C-linkage factory symbols. DO NOT rename.
 // ============================================================
 static const char* const kClasses[] = {"MyStrategy"};
-static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "my_strategy", "1.0.0", kClasses};
+static const char* const kMarkets[] = {"india"};
+static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "my_strategy", "1.0.0", kClasses, kMarkets};
 
 extern "C" ALGO_EXPORT const AlgoPluginInfo* algoGetInfo() { return &kInfo; }
 extern "C" ALGO_EXPORT AlgoStrategy* algoCreate(const char* cls, const char* /*instance*/) {
@@ -138,6 +139,49 @@ extern "C" ALGO_EXPORT void algoDestroy(AlgoStrategy* s) { delete s; }
 **Several strategies in one `.so`:** list every class in `kClasses` (set `class_count`) and return the right one from
 `algoCreate`. The same class may run as many instances as you like (one per user, per universe ...), each with its own
 `.ini`, book, worker thread and switch.
+
+### Strategy classes: the shared lifecycle (`AlgoStrategies.h`, the port of `algo/strategies.py`)
+
+For a strategy that should stop, exit, pause and report like every other one, derive from one of the three bases in
+`sdk/AlgoStrategies.h` instead of `AlgoStrategy`. How a strategy closes is the one thing that differs, so it is the base
+it picks:
+
+| Base | Close | `algo_stop` |
+|---|---|---|
+| `IndiaStrategy` | the engine's plugin manages the position | squares up and unsubscribes every portfolio of the book (no pause) |
+| `IndiaSelfClosing` | `leave()` each position, wait to be flat (`CLOSE_WAIT_S`), `drop()` what never was, `releaseAll()` | the same close, then the book's unsubscribe |
+| `UsStrategy` | its own limit orders: `leave()` arms them, `pump()` drives them until flat or `CLOSE_WAIT_S` | the close, `releaseRemaining()`, no squareup ever |
+
+```cpp
+#include "AlgoStrategies.h"
+using namespace algo_sdk;
+
+class DipPut final : public IndiaSelfClosing {
+    void build() override { /* read P(), track(), want() ... */ }
+    void positions(std::vector<Key>& out) const override { /* every open position */ }
+    void leave(Key k, const char* why) override { /* its own exit for one position */ }
+    void releaseAll() override { /* unsubscribe every portfolio it holds */ }
+    void onBars(const AlgoBarBatch& b) override { if (!mayEnter() || !inWindow()) return; /* ... */ }
+};
+ALGO_STRATEGIES(ALGO_CLASS(DipPut, "nifty_bull_put_spread", "india"))   // the class reads [nifty_bull_put_spread]
+```
+
+* **Parameters** come from the same `params.ini` the Python reads (one `[section]` per strategy, `[engine]` merged into
+  `ENGINE`, values as Python literals, times as `HH:MM` text). `P().getInt("RSI_N")`, `P().get("SIZING.ival_pct")` reaches
+  into a dict, `P().toParams("SUBSCRIBE", params)` copies a dict, `P().item("BASKET", i, ...)` walks a list.
+* **The host sets up the book** before `build()`: user `USER`, name `STRATEGY` (else the section), `PF_START`, and the
+  bridge options `ADD_QTY`, `SQUAREUP_SETTLE_S`, `UNSUBSCRIBE_ON_RETIRE`, `SQUAREUP_ON_REPOINT` when present.
+* **The base reads** `WINDOW` (or `WINDOW_START` / `WINDOW_END`), `EXIT_AT` (closes and stops itself then) and
+  `CLOSE_WAIT_S`, and gives `inWindow()`, `pastExit()`, `mayEnter()` (false while paused or stopping), `later(seconds, fn)`
+  (timers the stop cancels; the base owns `onTimer`), `onTeardown(fn)`, `count("why")` and `say("text")`.
+* **Operator commands** (`algo_stop`, `algo_exit`, `algo_pause` / `algo_resume`, `algo_status`, `algo_pfs`, `algo_orders`,
+  `algo_counts`, `algo_params`, `algo_reload`) work on it by name with no code of its own: write the hooks
+  (`label`, `report`, `headline`, `positionInfo`, `orders`, `pendingExits`, and per base `drop` / `releaseAll` or
+  `beforeClose` / `pump` / `releaseRemaining` / `hurryExits`).
+* A close never blocks: the waits run on `later()` timers, so the position updates that end them still arrive.
+
+`sdk/examples/Lifecycle/LifecycleStrategies.cpp` has one small strategy per base; `tests/test_strategies.cpp` drives them
+through every command.
 
 ---
 

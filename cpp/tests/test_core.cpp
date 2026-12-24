@@ -1195,6 +1195,47 @@ static void testAlgoControl() {
         svc->stop();
     }
 
+    // ---- the pf_* functions: assign (none while OFF / unticked), activate = the swap, leg / mark / cooling, portfolios ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        AlgoControl ac(svc.get(), &reg, nullptr, nullptr, say);
+        double now = 1000.0;
+        ac.setClock([&] { return now; });
+        BridgeConfig bc; bc.squareup_settle_s = 0; bc.add_qty = 5;
+        ac.algoStart(3, "stocks", 1001, bc);
+        bool threw = false;
+        try { AlgoControl::bookKey(500, 100); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw && AlgoControl::bookKey(500, 0) == 500 && AlgoControl::bookKey(500, 2) == 50002);
+        CHECK(!ac.pfAssign("stocks", 500, 900, "RELIANCE"));                 // OFF: no number is used up
+        ac.algoSendOn("stocks");
+        auto a = ac.pfAssign("stocks", 500, 900, "RELIANCE");
+        CHECK(a && a->pf == 1001 && a->created && !a->old_pf && a->instrument == 500 && a->option == 900);
+        CHECK(ac.pfActivate(*a, "CALL", {{"target", int64_t{100}}}));
+        CHECK(waitUntil([&] { return wire->seq(1001).size() == 4; }));
+        CHECK((wire->seq(1001) == std::vector<std::string>{"subscribe", "pause_unpause:Pause", "apply", "pause_unpause:UnPause"}));
+        CHECK(ac.pfLeg("stocks", 500) == std::optional<std::string>("CALL"));
+        auto again = ac.pfAssign("stocks", 500, 900);                          // the same option: the same portfolio
+        CHECK(again && again->pf == 1001 && !again->created);
+        auto moved = ac.pfAssign("stocks", 500, 950, "RELIANCE");             // another option: a new one, the old retires
+        CHECK(moved && moved->pf == 1002 && moved->old_pf == 1001);
+        auto slot1 = ac.pfAssign("stocks", 500, 960, "", 1);                   // slot 1 of the same instrument
+        CHECK(slot1 && slot1->pf == 1003 && slot1->slot == 1);
+        ac.pfMark("stocks", 500, std::string("PUT"), 950, 1);
+        CHECK(ac.pfLeg("stocks", 500, 1) == std::optional<std::string>("PUT"));
+        CHECK(ac.pfAllowed("stocks", 500));
+        ac.book("stocks")->setAllow(AlgoControl::bookKey(500, 2), false);    // the console unticked slot 2
+        CHECK(!ac.pfAllowed("stocks", 500, 2) && !ac.pfAssign("stocks", 500, 970, "", 2));
+        CHECK(!ac.pfCooling("stocks", 500, 30));
+        ac.book("stocks")->last_fail[500] = 990.0;                            // failed 10 s ago
+        CHECK(ac.pfCooling("stocks", 500, 30) && !ac.pfCooling("stocks", 500, 5) && !ac.pfCooling("stocks", 500, 0));
+        auto rows = ac.algoPortfolios("stocks");
+        CHECK(rows.size() == 2 && rows[0].pf == 1002 && rows[0].instrument == 500 && rows[1].pf == 1003 && rows[1].slot == 1);
+        CHECK(rows[0].name == "RELIANCE" && rows[0].algo == "stocks");
+        svc->stop();
+    }
+
     // ---- algo_closes_itself: exit -> close(false); stop -> halt, close(true), unsubscribe without squareup ----
     {
         NatsConfig cfg; cfg.send_on = true;

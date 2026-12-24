@@ -23,7 +23,7 @@ find_package(PostgreSQL REQUIRED)
 # (master.cpp) and the executables get them too.
 add_library(algo_core STATIC core/ini.cpp core/tz.cpp core/market.cpp core/mirror_ring.cpp core/process_config.cpp
                              core/event_bus.cpp core/plugin.cpp core/app.cpp core/sql.cpp core/statedb.cpp
-                             core/pfstate.cpp core/limits.cpp)
+                             core/pfstate.cpp core/limits.cpp core/params.cpp)
 target_include_directories(algo_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(algo_core PUBLIC SQLite::SQLite3 PostgreSQL::PostgreSQL)
 if(UNIX AND NOT APPLE)
@@ -43,9 +43,18 @@ target_link_libraries(algo_comms PUBLIC algo_core)
 add_library(algo_strategy STATIC strategy/registry.cpp strategy/book.cpp strategy/bridge.cpp strategy/guard.cpp strategy/totals.cpp strategy/algo_control.cpp)
 target_link_libraries(algo_strategy PUBLIC algo_core algo_comms)
 
-# host layer: the SDK's services answered for strategies (contracts first; book, quotes, analytics follow)
-add_library(algo_host STATIC host/contract_api.cpp)
-target_link_libraries(algo_host PUBLIC algo_data)
+# host layer: the SDK's services answered for strategies (contracts, book, commands, quotes) and the strategy classes'
+# lifecycle (strategy_host: algo_start / algo_stop ... by params.ini section, the strategies.py port)
+add_library(algo_host STATIC host/contract_api.cpp host/strategy_host.cpp)
+target_link_libraries(algo_host PUBLIC algo_data algo_strategy algo_comms ${CMAKE_DL_LIBS})
+
+# the demo strategies of the class layer: one per base (IndiaStrategy, IndiaSelfClosing, UsStrategy)
+add_library(LifecycleStrategies SHARED sdk/examples/Lifecycle/LifecycleStrategies.cpp)
+target_include_directories(LifecycleStrategies PRIVATE sdk)
+set_target_properties(LifecycleStrategies PROPERTIES CXX_STANDARD 17 CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+add_executable(params_dump tools/params_dump.cpp)
+target_link_libraries(params_dump PRIVATE algo_core)
 
 add_executable(candles_replay tools/candles_replay.cpp)
 target_link_libraries(candles_replay PRIVATE algo_data)
@@ -60,6 +69,13 @@ enable_testing()
 add_executable(test_core tests/test_core.cpp)
 target_link_libraries(test_core PRIVATE algo_data algo_host algo_strategy algo_comms)
 add_test(NAME test_core COMMAND test_core WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(test_strategies tests/test_strategies.cpp)
+target_link_libraries(test_strategies PRIVATE algo_host)
+add_dependencies(test_strategies LifecycleStrategies)
+add_test(NAME test_strategies COMMAND test_strategies $<TARGET_FILE:LifecycleStrategies> WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME params_parity
+         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/parity/params_parity.py --bin $<TARGET_FILE:params_dump>
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
 add_executable(test_feed tests/test_feed.cpp)
 target_link_libraries(test_feed PRIVATE algo_data)
 add_test(NAME test_feed COMMAND test_feed WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

@@ -153,7 +153,8 @@ private:
 // Required C-linkage factory symbols. DO NOT rename.
 // ============================================================
 static const char* const kClasses[] = {"NiftySmaCross"};
-static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "nifty_sma_cross", "1.0.0", kClasses};
+static const char* const kMarkets[] = {"india"};
+static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "nifty_sma_cross", "1.0.0", kClasses, kMarkets};
 
 extern "C" ALGO_EXPORT const AlgoPluginInfo* algoGetInfo() { return &kInfo; }
 extern "C" ALGO_EXPORT AlgoStrategy* algoCreate(const char* cls, const char* /*instance*/) {

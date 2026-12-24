@@ -24,7 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 
-static constexpr uint32_t ALGO_SDK_API_VERSION = 3;   // 3: AlgoBar.cvd -> di (depth imbalance), AlgoQuote.ltq removed
+static constexpr uint32_t ALGO_SDK_API_VERSION = 4;   // 4: operator-command hooks (AlgoStrategy::onStopRequest ...), stop_self(unsub, pause),
+                                                      //    send_on, seconds_of_day, AlgoPluginInfo.class_markets (AlgoStrategies.h builds on them)
+                                                      // 3: AlgoBar.cvd -> di (depth imbalance), AlgoQuote.ltq removed
                                                       // 2: find (exact) / find_fut / find_spot / find_opt / moneyness / step_strike, INDEX
 
 #define ALGO_EXPORT __attribute__((visibility("default")))
@@ -349,13 +351,18 @@ struct AlgoHostAPI {
 
     // control and context
     bool     (*sending)(void*) noexcept;                       // this strategy's switch AND the master switch are on
-    void     (*stop_self)(void*, bool unsubscribe) noexcept;   // the algo_stop sequence for all its portfolios, then onStop
+    bool     (*send_on)(void*) noexcept;                       // switch this strategy ON (nats_send(True, client=...)); false if refused
+    // The algo_stop sequence for all its book's portfolios (pause -> squareup -> settle -> unsubscribe; unsubscribe=false
+    // skips it all, pause=false skips the pause), then onStop and destroy. Runs on a host thread, never this callback's.
+    void     (*stop_self)(void*, bool unsubscribe, bool pause) noexcept;
+    void     (*close_done)(void*) noexcept;                    // the close asked for by onCloseAll() is finished (or given up)
     void     (*timer)(void*, int32_t ms) noexcept;             // one-shot: call again from onTimer to repeat
     void     (*log)(void*, AlgoLogLevel, const char* msg, int32_t len) noexcept;   // to a ring, formatted off-thread
     void     (*event)(void*, const char* msg, int32_t len) noexcept;               // to the API `events` stream (the operator sees it)
     void     (*set_var)(void*, const char* key, const char* value) noexcept;       // shown in algo_status (like the engine's update_ui_vars)
     int64_t  (*clock_ns)(void*) noexcept;                      // monotonic nanoseconds
     int32_t  (*minute_of_day)(void*) noexcept;                 // exchange local minute of the day, now
+    int32_t  (*seconds_of_day)(void*) noexcept;                // exchange local second of the day, now
     int32_t  (*today)(void*) noexcept;                         // exchange date, yyyymmdd
     int32_t  (*user)(void*) noexcept;                          // the user this instance trades as
     void     (*name)(void*, char* buf, int32_t len) noexcept;  // this instance's strategy name
@@ -390,6 +397,22 @@ public:
     virtual void onSendingChanged(bool on) {}                           // its switch or the master switch flipped
     virtual void onSettingsUpdate(const AlgoSettings& settings) {}      // live keys changed through the API (config_set)
     virtual void onStop() {}                                            // last call before algoDestroy
+
+    // ---- operator commands (algo_stop / algo_exit / algo_pause / algo_resume / algo_status by name) --------------------
+    // A strategy built on AlgoStrategies.h gets all of these from its base class; a bare AlgoStrategy leaves them alone and
+    // the host does what the Python does for a bare automation (engine pause / squareup / unsubscribe of its book).
+    virtual uint32_t lifecycle() const { return 0; }                    // 0 bare, 1 India, 2 India self-closing, 3 US
+    virtual void onStopRequest() {}                                     // close the way this strategy closes, then stopSelf()
+    virtual void onExitRequest(const char* which) {}                    // close one position (its label / key) with its own exit
+    virtual void onCloseAll() {}                                        // square-up-all / algo_stop handed over (self-closing / US):
+                                                                        // close everything, then closeDone(); the caller waits for it
+    virtual void onHaltRequest() {}                                     // algo_stop / algo_unsubscribe: no new entries from now on
+    virtual void onPauseRequest() {}                                    // no new entries; open positions still managed
+    virtual void onResumeRequest() {}                                   // entries allowed again
+    virtual int32_t openPositions() const { return 0; }
+    // Text for algo_list / algo_status / algo_pfs / algo_orders / algo_counts: what = 0 summary line, 1 status detail,
+    // 2 portfolios, 3 working orders, 4 signal counts. Writes at most len-1 bytes + NUL, returns the full length.
+    virtual uint32_t onReport(int32_t what, char* buf, uint32_t len) const { if (buf && len) buf[0] = '\0'; return 0; }
 
 protected:
     // ---- contracts -------------------------------------------------------------------------------------
@@ -459,13 +482,16 @@ protected:
 
     // ---- control and context ----------------------------------------------------------------------------------
     bool    sending() const noexcept               { return _h && _h->sending(_c); }
-    void    stopSelf(bool unsub = true) noexcept   { if (_h) _h->stop_self(_c, unsub); }
+    bool    sendOn() noexcept                      { return _h && _h->send_on && _h->send_on(_c); }
+    void    stopSelf(bool unsub = true, bool pause = true) noexcept { if (_h) _h->stop_self(_c, unsub, pause); }
+    void    closeDone() noexcept                   { if (_h && _h->close_done) _h->close_done(_c); }
     void    setTimerMs(int32_t ms) noexcept        { if (_h) _h->timer(_c, ms); }
     void    log(const char* msg, AlgoLogLevel lv = AlgoLogLevel::INFO) noexcept { if (_h && msg) _h->log(_c, lv, msg, static_cast<int32_t>(std::strlen(msg))); }
     void    event(const char* msg) noexcept       { if (_h && msg) _h->event(_c, msg, static_cast<int32_t>(std::strlen(msg))); }
     void    setVar(const char* k, const char* v) noexcept { if (_h && k && v) _h->set_var(_c, k, v); }
     int64_t clockNs() const noexcept               { return _h ? _h->clock_ns(_c) : 0; }
     int32_t minuteOfDay() const noexcept           { return _h ? _h->minute_of_day(_c) : -1; }
+    int32_t secondsOfDay() const noexcept          { return (_h && _h->seconds_of_day) ? _h->seconds_of_day(_c) : -1; }
     int32_t today() const noexcept                 { return _h ? _h->today(_c) : 0; }
     int32_t user() const noexcept                  { return _h ? _h->user(_c) : 0; }
     void    name(char* buf, int32_t len) const noexcept { if (_h) _h->name(_c, buf, len); else if (buf && len > 0) buf[0] = '\0'; }
@@ -486,7 +512,8 @@ struct AlgoPluginInfo {
     uint32_t           class_count;
     const char*        plugin_name;      // e.g. "nifty_strategies"
     const char*        plugin_version;   // semver, e.g. "1.0.0"
-    const char* const* class_names;      // class_count names
+    const char* const* class_names;      // class_count names: the params.ini section each class reads (algo_start("name"))
+    const char* const* class_markets;    // class_count markets: "india" / "us" (nullptr: not known)
 };
 
 // ---------------------------------------------------------------------------

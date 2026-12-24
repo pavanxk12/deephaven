@@ -146,7 +146,7 @@ static int64_t hPf(void* c, int32_t) noexcept { return H(c).next_job++; }
 static int64_t hUnsub(void* c, int32_t, int32_t) noexcept { return H(c).next_job++; }
 static bool hPfState(void*, int32_t, AlgoPfState*) noexcept { return false; }
 static bool hSending(void* c) noexcept { return H(c).sending; }
-static void hStopSelf(void*, bool) noexcept {}
+static void hStopSelf(void*, bool, bool) noexcept {}
 static void hTimer(void*, int32_t) noexcept {}
 static void hLog(void* c, AlgoLogLevel lv, const char* m, int32_t n) noexcept { H(c).logs.emplace_back(m, static_cast<size_t>(n)); std::printf("    [log %d] %.*s\n", static_cast<int>(lv), n, m); }
 static void hEvent(void*, const char*, int32_t) noexcept {}

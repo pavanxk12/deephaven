@@ -155,7 +155,8 @@ private:
 };
 
 static const char* const kClasses[] = {"BasketRsiSingle"};
-static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "basket_rsi_single", "1.0.0", kClasses};
+static const char* const kMarkets[] = {"india"};
+static const AlgoPluginInfo kInfo = {ALGO_SDK_API_VERSION, 1, "basket_rsi_single", "1.0.0", kClasses, kMarkets};
 
 extern "C" ALGO_EXPORT const AlgoPluginInfo* algoGetInfo() { return &kInfo; }
 extern "C" ALGO_EXPORT AlgoStrategy* algoCreate(const char* cls, const char*) {
