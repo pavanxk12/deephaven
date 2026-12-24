@@ -6,10 +6,10 @@
 //   candles_replay --format "%d-%m-%Y %H:%M:%S" --tz Asia/Kolkata --bucket 60 --start <epoch s> [--grace 10]
 //                  [--master tokens.txt] [--overflow 4096] [--quotes quotes.csv] input.csv output.csv
 //
-// input.csv:  batch,part,token,ltp,vol,ltt,ltq[,bid,ask,bid_qty,ask_qty]
+// input.csv:  batch,part,token,ltp,vol,ltt[,bid,ask,bid_qty,ask_qty[,b0q,b1q,b2q,b3q,b4q,a0q,a1q,a2q,a3q,a4q]]
 //             (part 0 = added, 1 = modified: one batch is all its added rows, then its modified rows; ltt "<null>" = null)
-// output.csv: token,start,open,high,low,close,volume,cvd            (prices in raw minor units)
-// quotes.csv: token,ltp,bid,ask,bid_qty,ask_qty,ltq,cum_volume,time_ns   (the last known value of each part)
+// output.csv: token,start,open,high,low,close,volume,di             (prices in raw minor units, di as %.17g)
+// quotes.csv: token,ltp,bid,ask,bid_qty,ask_qty,cum_volume,time_ns  (the last known value of each part)
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -80,12 +80,14 @@ int main(int argc, char** argv) {
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         split(line, f);
-        if (f.size() != 7 && f.size() != 11) { std::cerr << "bad line (7 or 11 fields): " << line << "\n"; return 1; }
+        if (f.size() != 6 && f.size() != 10 && f.size() != 20) { std::cerr << "bad line (6, 10 or 20 fields): " << line << "\n"; return 1; }
         Row r{std::atol(f[0].c_str()), std::atoi(f[1].c_str()), {}, -1};
         r.r.token = std::atoll(f[2].c_str());
-        r.r.ltp = num(f[3]); r.r.vol = num(f[4]); r.r.ltq = num(f[6]);
+        r.r.ltp = num(f[3]); r.r.vol = num(f[4]);
         r.r.bid = r.r.ask = r.r.bid_qty = r.r.ask_qty = NAN;
-        if (f.size() == 11) { r.r.bid = num(f[7]); r.r.ask = num(f[8]); r.r.bid_qty = num(f[9]); r.r.ask_qty = num(f[10]); }
+        for (int k = 0; k < 5; ++k) r.r.bq[k] = r.r.aq[k] = NAN;
+        if (f.size() >= 10) { r.r.bid = num(f[6]); r.r.ask = num(f[7]); r.r.bid_qty = num(f[8]); r.r.ask_qty = num(f[9]); }
+        if (f.size() == 20) for (int k = 0; k < 5; ++k) { r.r.bq[k] = num(f[10 + k]); r.r.aq[k] = num(f[15 + k]); }
         if (f[5] != "<null>") { r.text = static_cast<long>(texts.size()); texts.push_back(f[5]); }
         rows.push_back(r);
     }
@@ -116,21 +118,21 @@ int main(int argc, char** argv) {
 
     FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out) { std::cerr << "cannot write " << out_path << "\n"; return 1; }
-    std::fprintf(out, "token,start,open,high,low,close,volume,cvd\n");
+    std::fprintf(out, "token,start,open,high,low,close,volume,di\n");
     for (const auto& x : bars)
-        std::fprintf(out, "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", (long long)x.token, (long long)x.start, (long long)x.open,
-                     (long long)x.high, (long long)x.low, (long long)x.close, (long long)x.volume, (long long)x.cvd);
+        std::fprintf(out, "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%.17g\n", (long long)x.token, (long long)x.start, (long long)x.open,
+                     (long long)x.high, (long long)x.low, (long long)x.close, (long long)x.volume, x.di);
     std::fclose(out);
 
     if (!quotes_path.empty()) {
         FILE* q = std::fopen(quotes_path.c_str(), "w");
         if (!q) { std::cerr << "cannot write " << quotes_path << "\n"; return 1; }
-        std::fprintf(q, "token,ltp,bid,ask,bid_qty,ask_qty,ltq,cum_volume,time_ns\n");
+        std::fprintf(q, "token,ltp,bid,ask,bid_qty,ask_qty,cum_volume,time_ns\n");
         for (uint32_t id = 0; id < index.size(); ++id) {
             Quote v;
             if (!quotes.read(static_cast<int32_t>(id), v)) continue;
-            std::fprintf(q, "%lld,%lld,%lld,%lld,%d,%d,%d,%lld,%lld\n", (long long)index.tokenOf(static_cast<int32_t>(id)), (long long)v.ltp, (long long)v.bid,
-                         (long long)v.ask, v.bid_qty, v.ask_qty, v.ltq, (long long)v.cum_volume, (long long)v.time_ns);
+            std::fprintf(q, "%lld,%lld,%lld,%lld,%d,%d,%lld,%lld\n", (long long)index.tokenOf(static_cast<int32_t>(id)), (long long)v.ltp, (long long)v.bid,
+                         (long long)v.ask, v.bid_qty, v.ask_qty, (long long)v.cum_volume, (long long)v.time_ns);
         }
         std::fclose(q);
     }

@@ -29,6 +29,7 @@ class Plugin:
         self._threads: list[threading.Thread] = []
         self._halt = threading.Event()
         self._undo: list[Callable[[], None]] = []
+        self._scope = None                    # the Deephaven liveness scope that holds the tables start() made (None without Deephaven)
         self.log = log.get(self.name)
 
     # ---- to implement -------------------------------------------------------------------
@@ -100,6 +101,27 @@ class Plugin:
         self._app = app
         self._halt.clear()
 
+    def _start(self) -> None:
+        """start() inside this plugin's own liveness scope. Without one, every table start() makes (the candles writer, the monitor's
+        totals joined to the feed...) lives on in the session after the plugin is stopped or replaced -- a restarted candles kept the
+        old day's table, and the old monitor's views kept ticking. Tables other code built on top of them hold their own reference."""
+        try:
+            from deephaven.liveness_scope import LivenessScope
+        except ImportError:                   # no Deephaven (tests): nothing to hold
+            self.start()
+            return
+        self._scope = LivenessScope()
+        with self._scope.open():
+            self.start()
+
+    def _release_scope(self) -> None:
+        scope, self._scope = self._scope, None
+        if scope is not None:
+            try:
+                scope.release()
+            except Exception:
+                self.log.exception("releasing its tables failed")
+
     def _teardown(self) -> None:
         self._halt.set()
         for h in self._handles:
@@ -118,5 +140,6 @@ class Plugin:
             self.on_stop()
         except Exception:
             self.log.exception("on_stop failed")
+        self._release_scope()                 # last: listeners and threads that wrote to its tables are gone by now
         self._threads.clear()
         self._app = None

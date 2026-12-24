@@ -45,9 +45,9 @@ struct TextRow {
     int64_t     token;
     double      ltp;         // raw feed units (minor units); NaN / inf / <= 0 = no usable trade
     double      vol;         // cumulative volume
-    double      ltq;
     double      bid, ask;    // NaN / <= 0 = none
     double      bid_qty, ask_qty;
+    double      bq[5], aq[5];  // b0q..b4q / a0q..a4q: the 5 depth levels' quantities (NaN / <= 0 = 0), for di
     const char* ltt;         // nullptr = null
     uint32_t    ltt_len;
 };
@@ -59,7 +59,8 @@ struct AdapterStats {
 // TextRow -> Tick, with the exact rules of the Python Candles plugin for the trade part (_clean + LttParser):
 //   * a trade needs ltp finite and > 0, vol finite and >= 0, ltt not null, and an ltt that parses;
 //     otherwise the row carries no trade (ltp = 0) but its bid / ask still go through;
-//   * ltq that is missing / not finite / <= 0 is 0; vol is truncated to an integer (numpy astype(int64));
+//   * di = (sum b0q..b4q - sum a0q..a4q) / (both sums); a null / NaN / negative quantity counts 0, an empty book gives 0
+//     (Candles._di); vol is truncated to an integer (numpy astype(int64));
 //   * dedup_key is a hash of the RAW ltt text, so the repeat check compares the text itself, as the Python does.
 // A row with neither a usable trade nor a usable bid / ask is dropped.
 class TextRowAdapter {
@@ -80,6 +81,7 @@ public:
         t.token = static_cast<int32_t>(r.token);
         if (std::isfinite(r.bid) && r.bid > 0) { t.bid = std::llround(r.bid); t.bid_qty = qty(r.bid_qty); }
         if (std::isfinite(r.ask) && r.ask > 0) { t.ask = std::llround(r.ask); t.ask_qty = qty(r.ask_qty); }
+        t.di = static_cast<float>(depthImbalance(r));
 
         bool trade = std::isfinite(r.ltp) && r.ltp > 0 && std::isfinite(r.vol) && r.vol >= 0 && r.ltt != nullptr;
         int64_t price = 0, sec = 0;
@@ -95,7 +97,6 @@ public:
             t.ltp = price;
             t.cum_volume = static_cast<int64_t>(r.vol);
             t.time_ns = sec * 1000000000LL;
-            t.ltq = (std::isfinite(r.ltq) && r.ltq > 0) ? static_cast<int32_t>(std::llround(r.ltq)) : 0;
             t.dedup_key = fnv1a32(r.ltt, r.ltt_len);
             ++stats_.trades;
         } else {
@@ -112,6 +113,17 @@ public:
         uint32_t h = 2166136261u;
         for (uint32_t i = 0; i < n; ++i) { h ^= static_cast<unsigned char>(p[i]); h *= 16777619u; }
         return h;
+    }
+
+    // Candles._di for one row: summed in the same order as the Python (level 0 first), in double.
+    static double depthImbalance(const TextRow& r) noexcept {
+        double b = 0, a = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (std::isfinite(r.bq[i]) && r.bq[i] > 0) b += r.bq[i];
+            if (std::isfinite(r.aq[i]) && r.aq[i] > 0) a += r.aq[i];
+        }
+        const double t = b + a;
+        return t > 0 ? (b - a) / t : 0.0;
     }
 
 private:

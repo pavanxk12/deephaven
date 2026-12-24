@@ -77,6 +77,37 @@ Bridge::Token Bridge::onHalt(std::function<void()> cb) {
     halt_cbs_.emplace_back(t, std::move(cb));
     return t;
 }
+Bridge::Token Bridge::onClose(std::function<void()> cb) {
+    std::lock_guard<std::mutex> g(cb_mu_);
+    const Token t = next_token_++;
+    close_cbs_.emplace_back(t, std::move(cb));
+    return t;
+}
+void Bridge::removeClose(Token t) {
+    std::lock_guard<std::mutex> g(cb_mu_);
+    for (auto it = close_cbs_.begin(); it != close_cbs_.end(); ++it) if (it->first == t) { close_cbs_.erase(it); return; }
+}
+bool Bridge::closesItself() const {
+    std::lock_guard<std::mutex> g(cb_mu_);
+    return !close_cbs_.empty();
+}
+
+// The strategy closes its own positions and has now been asked to: its callbacks run HERE, in the caller's thread, so
+// whatever follows (an unsubscribe) only happens once they are done. A callback that throws is noted; nothing is then
+// squared up for it, so its positions may still be open.
+bool Bridge::closedByStrategy() {
+    std::vector<std::pair<Token, std::function<void()>>> cbs;
+    { std::lock_guard<std::mutex> g(cb_mu_); cbs = close_cbs_; }
+    if (cbs.empty()) return false;
+    for (auto& [t, cb] : cbs) {
+        try { cb(); }
+        catch (...) {
+            if (nats_) nats_->note(0, "close", "failed", client_ + ": the strategy's own close failed; NOTHING was squared up, positions may still be open");
+        }
+    }
+    return true;
+}
+
 void Bridge::removeEnable(Token t) {
     std::lock_guard<std::mutex> g(cb_mu_);
     for (auto it = enable_cbs_.begin(); it != enable_cbs_.end(); ++it) if (it->first == t) { enable_cbs_.erase(it); return; }
@@ -238,6 +269,10 @@ void Bridge::unpauseAll() {
 
 void Bridge::exitAll(bool pause) {
     if (!guard() || !book_) return;
+    if (closedByStrategy()) {                                // it closed its own positions (limit orders): nothing sent from here
+        for (int64_t t : std::vector<int64_t>(book_->tracked.begin(), book_->tracked.end())) book_->setLive(t, std::nullopt);
+        return;
+    }
     const auto u = user();
     for (int64_t pf : book_->allPfs()) {
         if (dryRun()) continue;
@@ -254,23 +289,26 @@ std::vector<std::future<Reply>> Bridge::unsubscribeAll(bool pause) {
     std::vector<std::pair<Token, std::function<void()>>> cbs;
     { std::lock_guard<std::mutex> g(cb_mu_); cbs = halt_cbs_; }
     for (auto& [t, cb] : cbs) cb();                          // strategies stop producing signals
+    const bool closed = closedByStrategy();                  // closed with its own limit orders: unsubscribe, no squareup
     const auto u = user();
     std::vector<std::future<Reply>> futures;
     for (int64_t pf : book_->currentPfs())
-        futures.push_back(nats_->submit(pf, unsubscribeJob(pf, pause), u, client_, "unsubscribe"));
+        futures.push_back(nats_->submit(pf, unsubscribeJob(pf, pause && !closed, !closed), u, client_, "unsubscribe"));
     for (int64_t t : std::vector<int64_t>(book_->tracked.begin(), book_->tracked.end())) book_->setLive(t, std::nullopt);
     return futures;
 }
 
-Job Bridge::unsubscribeJob(int64_t pf, bool pause) {
-    return [this, pf, pause](Call& call) -> Reply {
+Job Bridge::unsubscribeJob(int64_t pf, bool pause, bool squareup) {
+    return [this, pf, pause, squareup](Call& call) -> Reply {
         auto pf_token = subscribedToken(pf);
         if (!pf_token) return Reply{true, "ok", pf, "", {}, 0};   // nothing to unsubscribe
         if (pause) { Reply r = pauseStep(call, pf, "Pause"); if (!r.ok) return r; }
-        Reply sq = call("squareup", {});
-        if (!sq.ok) return sq;
-        if (cfg_.squareup_settle_s > 0 && !nats_->waitUnlessStopped(cfg_.squareup_settle_s))   // let the close fill first
-            return Reply{false, "stopped", pf, "unsubscribe", {}, 0};    // the service is stopping: do not hang it
+        if (squareup) {
+            Reply sq = call("squareup", {});
+            if (!sq.ok) return sq;
+            if (cfg_.squareup_settle_s > 0 && !nats_->waitUnlessStopped(cfg_.squareup_settle_s))   // let the close fill first
+                return Reply{false, "stopped", pf, "unsubscribe", {}, 0};    // the service is stopping: do not hang it
+        }
         return call("unsubscribe", sub(*pf_token));
     };
 }

@@ -13,7 +13,7 @@ void QuoteTable::update(const Tick& t) noexcept {
     for (int i = 0; i < 7; ++i) w[i] = s.w[i].load(std::memory_order_relaxed);
     Quote q;
     std::memcpy(&q, w, sizeof q);
-    if (t.hasTrade()) { q.ltp = t.ltp; q.cum_volume = t.cum_volume; q.time_ns = t.time_ns; q.ltq = t.ltq; }
+    if (t.hasTrade()) { q.ltp = t.ltp; q.cum_volume = t.cum_volume; q.time_ns = t.time_ns; }
     if (t.hasBid())   { q.bid = t.bid; q.bid_qty = t.bid_qty; }
     if (t.hasAsk())   { q.ask = t.ask; q.ask_qty = t.ask_qty; }
     std::memcpy(w, &q, sizeof q);

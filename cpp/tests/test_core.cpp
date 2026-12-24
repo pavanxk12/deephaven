@@ -33,6 +33,8 @@
 #include "strategy/book.h"
 #include "strategy/bridge.h"
 #include "strategy/guard.h"
+#include "strategy/totals.h"
+#include "strategy/algo_control.h"
 #include "strategy/registry.h"
 #include "core/tz.h"
 #include "data/ltt_parser.h"
@@ -915,6 +917,58 @@ static void testBridge() {
         CHECK(noted);
     }
 
+    // ---- a strategy that closes its OWN positions (on_close): exitAll sends no squareup, unsubscribeAll unsubscribes
+    //      without pause / squareup / settle, and the close runs before the unsubscribes are queued ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        Portfolios book("m", "s", 1001, &reg, 3, "bk");
+        book.track({500});
+        const int64_t pf = book.assign(500, 900, "R", "us").pf;
+        book.subscribe(pf, 900);
+        BridgeConfig bc; bc.user = 3; bc.squareup_settle_s = 30;            // would hang the test if the settle ran
+        Bridge br(bc, "us");
+        br.bind(svc.get(), &book);
+        br.sendOn();
+        CHECK(!br.closesItself());
+        int closes = 0;
+        size_t sent_at_close = 99;
+        auto tok = br.onClose([&] { ++closes; sent_at_close = wire->seq(pf).size(); });
+        CHECK(br.closesItself());
+        book.setLive(500, std::string("CALL"), 900);
+        br.exitAll();
+        CHECK(closes == 1 && wire->seq(pf).empty() && !book.live.at(500));   // handed over, nothing sent, leg cleared
+        auto futs = br.unsubscribeAll();
+        CHECK(closes == 2 && sent_at_close == 0 && futs.size() == 1);
+        CHECK(futs[0].wait_for(std::chrono::seconds(3)) == std::future_status::ready && futs[0].get().ok);
+        CHECK((wire->seq(pf) == std::vector<std::string>{"unsubscribe"}));
+        br.removeClose(tok);
+        CHECK(!br.closesItself());
+        svc->stop();
+    }
+
+    // ---- a close callback that throws: noted, still no squareup ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        Portfolios book("m", "s", 1001, &reg, 3, "bk");
+        book.track({500});
+        const int64_t pf = book.assign(500, 900, "R", "us").pf;
+        book.subscribe(pf, 900);
+        BridgeConfig bc; bc.user = 3;
+        Bridge br(bc, "us");
+        br.bind(svc.get(), &book);
+        br.sendOn();
+        br.onClose([] { throw std::runtime_error("boom"); });
+        br.exitAll();
+        bool noted = false;
+        for (auto& e : svc->events()) noted |= e.cmd == "close" && e.status == "failed";
+        CHECK(noted && wire->seq(pf).empty());
+        svc->stop();
+    }
+
     // ---- the send switch gates the workflow (off -> dropped) ----
     {
         NatsConfig cfg; cfg.send_on = true;
@@ -968,6 +1022,209 @@ static void testBridge() {
         auto fut = br.pausePf(a.pf);
         CHECK(fut.has_value() && fut->get().ok);
         CHECK(waitUntil([&] { return book.isPaused(a.pf); }));      // brought in line via the listener
+        svc->stop();
+    }
+}
+
+static void testStrategyTotals() {
+    SECTION("strategy totals (the Monitor's turnover / M2M feed to the guard)");
+    auto raw = [](int64_t tok, const char* sym, const char* inst, const char* ot, double strike, double lot, double div) {
+        RawRow r; r.token = tok; r.symbol = sym; r.inst_type = inst; r.option_type = ot; r.strike = strike;
+        r.tick = 5; r.lot = lot; r.divisor = div; r.expiry = std::string(inst) == "EQ" ? -1 : 20261229;
+        return r;
+    };
+    MasterData m = MasterData::build({raw(35001, "NIFTY", "FUTIDX", "XX", NAN, 65, 100),
+                                      raw(48704, "NIFTY", "OPTIDX", "CE", 25000, 65, 100),
+                                      raw(2885, "RELIANCE", "EQ", "", NAN, 1, 100)});
+    std::map<int64_t, double> ltp;
+    auto ltp_of = [&](int64_t t) -> std::optional<double> { auto it = ltp.find(t); return it == ltp.end() ? std::nullopt : std::optional<double>(it->second); };
+
+    // ---- India: fills in exchange quantity (Mult 1), expense per crore by Kind, dedup, untagged portfolios ignored ----
+    {
+        Market mk; mk.price_div = 100; mk.expense["OPT"] = {100.0, 200.0}; mk.expense["FUT"] = {10.0, 20.0};
+        Registry reg;
+        reg.registerPf(3, 1147, "rsi", "", "rsi", "NIFTY");
+        StrategyTotals st(&m, mk, false, &reg, ltp_of);
+        st.onFill({31147, "A1", 1, 48704, 1, 65, 10000});                    // buy 65 @ 100.00
+        st.onFill({31147, "A1", 1, 48704, 1, 65, 10000});                    // the engine published it twice
+        st.onFill({31147, "A2", 1, 48704, 2, 65, 12000});                    // sell 65 @ 120.00
+        st.onFill({31147, "A3", 1, 35001, 1, 65, 2500000});                  // buy 65 FUT @ 25000.00, still open
+        st.onFill({31148, "B1", 1, 2885, 1, 10, 100000});                    // portfolio 1148 has no algo: nobody's
+        st.onFill({31147, "A4", 1, 2885, 1, 0, 100000});                     // zero quantity: nothing
+        auto t = st.totals();
+        CHECK(t.size() == 1 && t[0].strategy == "rsi");
+        const double opt_buy = 6500, opt_sell = 7800, fut_buy = 65 * 25000.0;
+        CHECK(std::fabs(t[0].turnover - (opt_buy + opt_sell + fut_buy)) < 1e-6);
+        const double exp_opt = opt_buy * 100 / 1e7 + opt_sell * 200 / 1e7, exp_fut = fut_buy * 10 / 1e7;
+        CHECK(std::fabs(t[0].expense - (exp_opt + exp_fut)) < 1e-9);
+        CHECK(!t[0].m2m);                                                    // no ltp yet: unknown, not 0
+        ltp[48704] = 11000;                                                  // flat on the option: realised only
+        t = st.totals();
+        CHECK(t[0].m2m && std::fabs(*t[0].m2m - (1300 - exp_opt)) < 1e-6);  // the future (no ltp) is left out
+        ltp[35001] = 2501000;                                                // 25010.00: +10.00 on 65
+        t = st.totals();
+        CHECK(std::fabs(*t[0].gross_m2m - (1300 + 650)) < 1e-6 && std::fabs(*t[0].m2m - (1950 - exp_opt - exp_fut)) < 1e-6);
+
+        // the guard gets each change once; a later registry row tags the untagged portfolio from then on
+        Limits lim;
+        Guard guard(lim, nullptr, &reg);
+        CHECK(st.evaluate(guard) == 1 && st.evaluate(guard) == 0);
+        auto [tv, mv] = lim.seen("rsi");
+        CHECK(tv && std::fabs(*tv - t[0].turnover) < 1e-6 && mv && std::fabs(*mv - *t[0].m2m) < 1e-6);
+        reg.registerPf(3, 1148, "eq", "", "eq", "RELIANCE");
+        ltp[2885] = 101000;
+        CHECK(st.evaluate(guard) == 1);                                      // "eq" appears, "rsi" unchanged
+        auto [tv2, mv2] = lim.seen("eq");
+        CHECK(tv2 && std::fabs(*tv2 - 10000) < 1e-6 && mv2 && std::fabs(*mv2 - 100) < 1e-6);   // EQ: no expense rate
+    }
+
+    // ---- US: fills in LOTS, money = qty x lot x price; an equity (lot 1 / not in the lists) counts 1; no expense ----
+    {
+        Market mk; mk.price_div = 100;
+        Registry reg;
+        reg.registerPf(4, 1001, "us", "", "us", "NIFTY");
+        StrategyTotals st(&m, mk, true, &reg, ltp_of);
+        ltp.clear();
+        st.onFill({41001, "X", 1, 48704, 1, 2, 10000});                      // 2 lots x 65 @ 100.00
+        st.onFill({41001, "Y", 1, 2885, 2, 3, 100000});                      // 3 shares @ 1000.00
+        ltp[48704] = 10100;
+        ltp[2885] = 100000;
+        auto t = st.totals();
+        CHECK(t.size() == 1 && std::fabs(t[0].turnover - (2 * 65 * 100.0 + 3000)) < 1e-6);
+        CHECK(t[0].expense == 0 && t[0].m2m && std::fabs(*t[0].m2m - 2 * 65 * 1.0) < 1e-6);
+        StrategyTotals india_rules(&m, mk, false, &reg, ltp_of);              // the same fills read as quantities
+        india_rules.onFill({41001, "X", 1, 48704, 1, 2, 10000});
+        CHECK(std::fabs(india_rules.totals()[0].turnover - 200.0) < 1e-6);
+    }
+}
+
+static void testAlgoControl() {
+    SECTION("algo control (algo_start / stop / exit / pause / unpause / unsubscribe / closes_itself)");
+    std::vector<std::string> said;
+    auto say = [&](const std::string& t) { said.push_back(t); };
+    auto saidHas = [&](const char* part) { for (auto& t : said) if (t.find(part) != std::string::npos) return true; return false; };
+
+    // ---- start begins OFF; unknown names are reported, never thrown; bad arguments throw ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        Limits lim;
+        AlgoControl ac(svc.get(), &reg, &lim, nullptr, say);
+        CHECK(ac.algoStart(3, " stocks ", 1001));
+        CHECK(ac.running("stocks") && !ac.algoSending("stocks") && ac.algoList() == std::vector<std::string>{"stocks"});
+        CHECK(ac.algoSendOn("stocks") && ac.algoSending("stocks"));
+        ac.algoPause("nope");
+        CHECK(saidHas("algo_pause: no automation called 'nope'"));
+        bool threw = false;
+        try { ac.algoStart(0, "x"); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+        AlgoControl noreg(svc.get(), nullptr, nullptr, nullptr, say);
+        CHECK(!noreg.algoStart(3, "x") && saidHas("registry is not running"));
+        // a breached limit refuses ON
+        lim.setLimit("stocks", "turnover", 100.0);
+        lim.update("stocks", 200.0, std::nullopt);
+        ac.algoSendOff("stocks");
+        CHECK(!ac.algoSendOn("stocks") && saidHas("stocks: cannot switch ON"));
+        // a restart: OFF again, the same book (portfolios kept), a user change is said
+        Portfolios* b1 = ac.book("stocks");
+        b1->track({500});
+        CHECK(ac.algoStart(3, "stocks") && ac.book("stocks") == b1 && !ac.algoSending("stocks"));
+        CHECK(ac.algoStart(4, "stocks") && saidHas("was running for user 3") && ac.book("stocks") != b1);
+        svc->stop();
+    }
+
+    // ---- pause / unpause / exit / unsubscribe go to every portfolio of that strategy only ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        AlgoControl ac(svc.get(), &reg, nullptr, nullptr, say);
+        BridgeConfig bc; bc.squareup_settle_s = 0;
+        ac.algoStart(3, "a", 1001, bc);
+        ac.algoStart(3, "b", 2001, bc);
+        Portfolios* ba = ac.book("a");
+        ba->track({500});
+        const int64_t pa = ba->assign(500, 900, "R", "a").pf;
+        ba->subscribe(pa, 900);
+        Portfolios* bb = ac.book("b");
+        bb->track({600});
+        const int64_t pb = bb->assign(600, 950, "S", "b").pf;
+        bb->subscribe(pb, 950);
+        ac.algoSendOn("a");
+        ac.algoSendOn("b");
+        ac.algoPause("a");
+        CHECK(waitUntil([&] { return wire->seq(pa).size() == 1; }));
+        ac.algoUnpause("a");
+        CHECK(waitUntil([&] { return wire->seq(pa).size() == 2; }));
+        ac.algoExit("a", false);
+        CHECK(waitUntil([&] { return wire->seq(pa).size() == 3; }));
+        CHECK((wire->seq(pa) == std::vector<std::string>{"pause_unpause:Pause", "pause_unpause:UnPause", "squareup"}));
+        CHECK(wire->seq(pb).empty());                                         // the other strategy is untouched
+        ac.algoUnsubscribe("b");
+        CHECK(waitUntil([&] { return wire->seq(pb).size() == 3; }));
+        CHECK((wire->seq(pb) == std::vector<std::string>{"pause_unpause:Pause", "squareup", "unsubscribe"}));
+        svc->stop();
+    }
+
+    // ---- algo_stop: refused while OFF (nothing stopped); else unsubscribe, wait, then stop + on_stop hooks ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        AlgoControl ac(svc.get(), &reg, nullptr, nullptr, say);
+        BridgeConfig bc; bc.squareup_settle_s = 0;
+        ac.algoStart(3, "s", 1001, bc);
+        Portfolios* b = ac.book("s");
+        b->track({500});
+        const int64_t pf = b->assign(500, 900, "R", "s").pf;
+        b->subscribe(pf, 900);
+        int hooks = 0;
+        ac.onStop("s", [&] { ++hooks; });
+        CHECK(!ac.algoStop("s") && ac.running("s") && saidHas("s: NOT stopped"));   // sending is OFF
+        CHECK(wire->seq(pf).empty() && hooks == 0);
+        ac.algoSendOn("s");
+        CHECK(ac.algoStop("s", true, 5.0));
+        CHECK(!ac.running("s") && hooks == 1);
+        CHECK((wire->seq(pf) == std::vector<std::string>{"pause_unpause:Pause", "squareup", "unsubscribe"}));
+        CHECK(!svc->isStrategyOn("s"));                                       // a stopped strategy is OFF
+        // a strategy with no portfolios just stops; an unknown one is not stopped
+        ac.algoStart(3, "t", 3001, bc);
+        CHECK(ac.algoStop("t") && !ac.running("t"));
+        CHECK(!ac.algoStop("never"));
+        svc->stop();
+    }
+
+    // ---- algo_closes_itself: exit -> close(false); stop -> halt, close(true), unsubscribe without squareup ----
+    {
+        NatsConfig cfg; cfg.send_on = true;
+        auto [svc, wire] = makeSvc(cfg);
+        Registry reg;
+        AlgoControl ac(svc.get(), &reg, nullptr, nullptr, say);
+        BridgeConfig bc; bc.squareup_settle_s = 30;                          // would hang if a squareup settle ran
+        ac.algoStart(3, "us", 1001, bc);
+        Portfolios* b = ac.book("us");
+        b->track({500});
+        const int64_t pf = b->assign(500, 900, "R", "us").pf;
+        b->subscribe(pf, 900);
+        std::vector<std::string> calls;
+        auto stop = ac.algoClosesItself("us", [&](bool stopping) { calls.push_back(stopping ? "close(true)" : "close(false)"); },
+                                        [&] { calls.push_back("halt"); });
+        ac.algoSendOn("us");
+        ac.algoExit("us");
+        CHECK((calls == std::vector<std::string>{"close(false)"}) && wire->seq(pf).empty());
+        const auto t0 = std::chrono::steady_clock::now();
+        stop();
+        CHECK((calls == std::vector<std::string>{"close(false)", "halt", "close(true)"}));
+        CHECK((wire->seq(pf) == std::vector<std::string>{"unsubscribe"}) && !ac.running("us"));
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+        CHECK(saidHas("us: stopped"));
+        // a throwing close is reported, never propagated
+        ac.algoStart(3, "bad", 2001, bc);
+        ac.algoClosesItself("bad", [](bool) { throw std::runtime_error("x"); });
+        ac.algoSendOn("bad");
+        ac.algoExit("bad");
+        CHECK(saidHas("bad: closing failed (x)"));
         svc->stop();
     }
 }
@@ -1312,6 +1569,8 @@ int main() {
     testNats();
     testBridge();
     testGuard();
+    testStrategyTotals();
+    testAlgoControl();
     testPortfolioToken();
     testMasterService();
     testContractApi();

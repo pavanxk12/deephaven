@@ -10,7 +10,7 @@ DATA := data/ltt_parser.cpp data/token_index.cpp data/candle_aggregator.cpp data
 FEED := core/tz.cpp data/ltt_parser.cpp data/token_index.cpp data/token_ids.cpp data/candle_aggregator.cpp data/quote_table.cpp
 COMMS := comms/nats_service.cpp
 HOST := host/contract_api.cpp
-STRATEGY := strategy/registry.cpp strategy/book.cpp strategy/bridge.cpp strategy/guard.cpp
+STRATEGY := strategy/registry.cpp strategy/book.cpp strategy/bridge.cpp strategy/guard.cpp strategy/totals.cpp strategy/algo_control.cpp
 # libpq's header lives under a "postgresql" subdir on Debian/Ubuntu (/usr/include/postgresql/libpq-fe.h), not on the
 # plain include path; sqlite3.h usually is on the plain path already, so only the extra -I is needed here.
 # macOS: Homebrew's keg-only libpq (brew install libpq) is found automatically when present.

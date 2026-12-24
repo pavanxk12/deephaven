@@ -40,7 +40,7 @@ target_link_libraries(algo_comms PUBLIC algo_core)
 
 # strategy layer: registry/book/bridge/guard. registry+book link only core; bridge+guard also use comms (the send
 # service), as the Python package's imports do.
-add_library(algo_strategy STATIC strategy/registry.cpp strategy/book.cpp strategy/bridge.cpp strategy/guard.cpp)
+add_library(algo_strategy STATIC strategy/registry.cpp strategy/book.cpp strategy/bridge.cpp strategy/guard.cpp strategy/totals.cpp strategy/algo_control.cpp)
 target_link_libraries(algo_strategy PUBLIC algo_core algo_comms)
 
 # host layer: the SDK's services answered for strategies (contracts first; book, quotes, analytics follow)

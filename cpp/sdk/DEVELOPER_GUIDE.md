@@ -1,6 +1,6 @@
 # algod: Strategy Plugin Developer Guide
 
-**SDK version:** 2 (`ALGO_SDK_API_VERSION`)
+**SDK version:** 3 (`ALGO_SDK_API_VERSION`)
 **Audience:** quant developers writing signal strategies for algod, the C++ port of the Deephaven `algo` stack
 **Headers:** `sdk/AlgoSDK.h` (the interface, the only one you need) and `sdk/AlgoUtil.h` (optional helpers)
 
@@ -271,7 +271,7 @@ file's key), so a strategy stores plain tokens and asks `info()` when it needs t
 void onBars(const AlgoBarBatch& batch) override {
     for (uint32_t i = 0; i < batch.count; ++i) {
         const AlgoBar& b = batch.bars[i];      // token, idx, start_minute (epoch minutes), minute_of_day,
-                                               // open, high, low, close (minor units), volume, cvd
+                                               // open, high, low, close (minor units), volume, di (summed depth imbalance)
     }
 }
 ```
@@ -291,7 +291,7 @@ void onBars(const AlgoBarBatch& batch) override {
 
 ```cpp
 AlgoQuote q;
-quote(token, q);       // ltp, bid, ask, bid_qty, ask_qty, ltq, cum_volume, ltt_ns: one seqlock read, ~20 ns, never torn
+quote(token, q);       // ltp, bid, ask, bid_qty, ask_qty, cum_volume, ltt_ns: one seqlock read, ~20 ns, never torn
 ```
 
 `quote()` can be called from any handler. For every tick of some tokens, call `watchQuotes(tokens, n)` in `onStart`
@@ -563,8 +563,8 @@ idea of `07_basket_rsi_crossorder.py`, single order, with a relative filter).
 
 | struct | key fields |
 |---|---|
-| `AlgoBar` | token, idx, start_minute, minute_of_day, open, high, low, close, volume, cvd |
-| `AlgoQuote` | token, idx, ltp, bid, ask, bid_qty, ask_qty, ltq, cum_volume, ltt_ns |
+| `AlgoBar` | token, idx, start_minute, minute_of_day, open, high, low, close, volume, di (double: the bar's summed 5-level depth imbalance) |
+| `AlgoQuote` | token, idx, ltp, bid, ask, bid_qty, ask_qty, cum_volume, ltt_ns |
 | `AlgoContract` | token, future/spot/alt token, lot_size, expiry, strike, tick, divisor, kind, opt_type, symbol, underlying |
 | `AlgoAnalytics` | now, abs_idx / n_valid / pctile, rel_idx / n_valid / pctile, minute_of_day |
 | `AlgoAssignment` | user, pf, old_pf, token (tracked), pf_token (what the PF trades), slot, is_new |

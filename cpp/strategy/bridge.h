@@ -48,8 +48,15 @@ public:
     std::string state() const;                               // service_down / disconnected / dry / off / on
     Token onEnable(std::function<void()> cb);                // after sendOn(): re-check tokens sitting in a signal zone
     Token onHalt(std::function<void()> cb);                  // from unsubscribeAll(): stop producing signals
+    // This strategy closes its OWN positions (the US scripts: an exit is always a limit order on a new portfolio, never
+    // the engine's squareup). exitAll() and unsubscribeAll() then call it, in the caller's thread, and send no squareup:
+    // otherwise an operator's square-up-all would bypass the spread gate, the chase and the exact-quantity logic. The
+    // callback closes everything and returns when done (or given up); it must not throw.
+    Token onClose(std::function<void()> cb);
     void  removeEnable(Token t);
     void  removeHalt(Token t);
+    void  removeClose(Token t);
+    bool  closesItself() const;                              // has onClose() been registered? (decides what "square up" means)
 
     // ---- command sequences (start a workflow; return true if it was started) ------------------------------------
     bool retire(int64_t old_pf);
@@ -63,9 +70,10 @@ public:
     std::optional<std::future<Reply>> squareupPf(int64_t pf);   // the console only allows this while the PF is paused
     void pauseAll();
     void unpauseAll();                                       // current portfolios only; a retired one stays paused
-    void exitAll(bool pause = true);                         // square up every portfolio
-    std::vector<std::future<Reply>> unsubscribeAll(bool pause = true);  // stop signals, square up + unsubscribe each
-    Job unsubscribeJob(int64_t pf, bool pause = true);  // one PF's pause -> squareup -> (settle) -> unsubscribe (for the Guard)
+    void exitAll(bool pause = true);                         // square up every portfolio (or hand over to onClose)
+    std::vector<std::future<Reply>> unsubscribeAll(bool pause = true);  // stop signals, square up (or onClose) + unsubscribe each
+    // one PF's pause -> squareup -> (settle) -> unsubscribe (for the Guard); squareup=false skips the squareup and its settle
+    Job unsubscribeJob(int64_t pf, bool pause = true, bool squareup = true);
 
     // ---- lookups ------------------------------------------------------------------------------------------------
     std::optional<int64_t> user() const;                    // cfg.user, else the book's user
@@ -82,6 +90,7 @@ private:
     Payload sub(int64_t pf_token) const;                          // subscribe/unsubscribe payload (defaults + T1)
     Reply   pauseStep(Call& call, int64_t pf, const std::string& action);  // call + book update when ok
     bool    guard() const;                                      // may this bridge send right now?
+    bool    closedByStrategy();                                 // run the onClose callbacks; false when there are none
 
     BridgeConfig            cfg_;
     std::string             client_;
@@ -90,7 +99,7 @@ private:
     PfStates::Token         listener_ = 0;
 
     mutable std::mutex                              cb_mu_;
-    std::vector<std::pair<Token, std::function<void()>>> enable_cbs_, halt_cbs_;
+    std::vector<std::pair<Token, std::function<void()>>> enable_cbs_, halt_cbs_, close_cbs_;
     Token                                           next_token_ = 1;
 };
 

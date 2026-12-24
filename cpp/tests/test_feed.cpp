@@ -17,9 +17,18 @@ static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
 #define SECTION(name) std::printf("%s\n", name)
 
-static TextRow row(int64_t tok, double ltp, double vol, const char* ltt, double ltq = 1, double bid = NAN, double ask = NAN,
+static TextRow row(int64_t tok, double ltp, double vol, const char* ltt, double bid = NAN, double ask = NAN,
                    double bq = NAN, double aq = NAN) {
-    return TextRow{tok, ltp, vol, ltq, bid, ask, bq, aq, ltt, ltt ? static_cast<uint32_t>(std::strlen(ltt)) : 0u};
+    TextRow r{tok, ltp, vol, bid, ask, bq, aq, {NAN, NAN, NAN, NAN, NAN}, {NAN, NAN, NAN, NAN, NAN},
+              ltt, ltt ? static_cast<uint32_t>(std::strlen(ltt)) : 0u};
+    return r;
+}
+
+// the same row with its 5 depth levels (b0q..b4q, a0q..a4q)
+static TextRow depth(TextRow r, std::initializer_list<double> b, std::initializer_list<double> a) {
+    int i = 0; for (double q : b) r.bq[i++] = q;
+    i = 0;     for (double q : a) r.aq[i++] = q;
+    return r;
 }
 
 static void testTickLayout() {
@@ -38,23 +47,30 @@ static void testAdapter() {
     LttParser p; p.init("%d-%m-%Y %H:%M:%S", ist, err);
     TextRowAdapter a(p);
     Tick t;
-    CHECK(a.convert(row(7, 24500, 100, "15-10-2026 09:30:05", 3, 24495, 24505, 10, 20), t));
-    CHECK(t.token == 7 && t.ltp == 24500 && t.cum_volume == 100 && t.ltq == 3 && t.bid == 24495 && t.ask == 24505 && t.bid_qty == 10 && t.ask_qty == 20);
+    CHECK(a.convert(row(7, 24500, 100, "15-10-2026 09:30:05", 24495, 24505, 10, 20), t));
+    CHECK(t.token == 7 && t.ltp == 24500 && t.cum_volume == 100 && t.bid == 24495 && t.ask == 24505 && t.bid_qty == 10 && t.ask_qty == 20);
     CHECK(t.time_ns == (daysFromCivil(2026, 10, 15) * 86400 + 4 * 3600 + 5) * 1000000000LL);   // 09:30:05 IST = 04:00:05 UTC
     // no usable trade, but the quote still goes through
-    CHECK(a.convert(row(7, NAN, 100, "15-10-2026 09:30:05", 1, 24496, 24504), t) && !t.hasTrade() && t.bid == 24496 && t.ask == 24504);
-    CHECK(a.convert(row(7, 24500, 100, "garbage", 1, 24496), t) && !t.hasTrade() && t.bid == 24496);     // bad time: quote only
-    CHECK(a.convert(row(7, 24500, -1, "15-10-2026 09:30:05", 1, 0, 24504), t) && !t.hasTrade() && !t.hasBid() && t.hasAsk());
-    CHECK(a.convert(row(7, 24500, 100, nullptr, 1, 24496), t) && !t.hasTrade());                     // null ltt
+    CHECK(a.convert(row(7, NAN, 100, "15-10-2026 09:30:05", 24496, 24504), t) && !t.hasTrade() && t.bid == 24496 && t.ask == 24504);
+    CHECK(a.convert(row(7, 24500, 100, "garbage", 24496), t) && !t.hasTrade() && t.bid == 24496);     // bad time: quote only
+    CHECK(a.convert(row(7, 24500, -1, "15-10-2026 09:30:05", 0, 24504), t) && !t.hasTrade() && !t.hasBid() && t.hasAsk());
+    CHECK(a.convert(row(7, 24500, 100, nullptr, 24496), t) && !t.hasTrade());                     // null ltt
     // neither a trade nor a quote: dropped
     CHECK(!a.convert(row(7, 0, 100, "15-10-2026 09:30:05"), t));
-    CHECK(!a.convert(row(7, INFINITY, 100, "15-10-2026 09:30:05", 1, NAN, -3), t));
+    CHECK(!a.convert(row(7, INFINITY, 100, "15-10-2026 09:30:05", NAN, -3), t));
     CHECK(!a.convert(row(int64_t(1) << 40, 24500, 100, "15-10-2026 09:30:05"), t));               // token outside int32
-    // ltq that is not usable becomes 0; vol truncates; the dedup key is the RAW text
-    CHECK(a.convert(row(7, 24500, 100.9, "15-10-2026 09:30:05", NAN), t) && t.ltq == 0 && t.cum_volume == 100);
+    // vol truncates; the dedup key is the RAW text
+    CHECK(a.convert(row(7, 24500, 100.9, "15-10-2026 09:30:05"), t) && t.cum_volume == 100 && t.di == 0.0f);
     Tick u;
-    a.convert(row(7, 24500, 100, " 15-10-2026 09:30:05", 1), u);
+    a.convert(row(7, 24500, 100, " 15-10-2026 09:30:05"), u);
     CHECK(u.time_ns == t.time_ns && u.dedup_key != t.dedup_key);   // same instant, different text: not a repeat (as Python)
+    // di = (sum bids - sum asks) / both, over the 5 levels; null / NaN / negative = 0; an empty book = 0
+    Tick d;
+    CHECK(a.convert(depth(row(7, 24500, 100, "15-10-2026 09:30:05"), {10, 20, 30, 40, 50}, {50, 0, 0, 0, 0}), d));
+    CHECK(std::fabs(d.di - static_cast<float>((150.0 - 50.0) / 200.0)) < 1e-7f);
+    CHECK(a.convert(depth(row(7, 24500, 100, "15-10-2026 09:30:05"), {NAN, -5, 10, INFINITY, 0}, {-2147483648.0, 30, NAN, 0, 0}), d));
+    CHECK(std::fabs(d.di - static_cast<float>((10.0 - 30.0) / 40.0)) < 1e-7f);
+    CHECK(a.convert(depth(row(7, 24500, 100, "15-10-2026 09:30:05"), {0, 0, 0, 0, 0}, {NAN, -1, 0, 0, 0}), d) && d.di == 0.0f);
     CHECK(a.stats().quote_only >= 4 && a.stats().bad_time >= 1 && a.stats().bad_token == 1);
 }
 
@@ -64,7 +80,7 @@ static void testQuoteTable() {
     Quote v;
     CHECK(!q.read(3, v) && !q.read(-1, v) && !q.read(99, v));
     Tick t; t.idx = 3; t.token = 77;
-    t.ltp = 100; t.cum_volume = 10; t.time_ns = 5; t.ltq = 2; t.bid = 99; t.bid_qty = 4; t.ask = 101; t.ask_qty = 6;
+    t.ltp = 100; t.cum_volume = 10; t.time_ns = 5; t.bid = 99; t.bid_qty = 4; t.ask = 101; t.ask_qty = 6;
     q.update(t);
     CHECK(q.read(3, v) && v.ltp == 100 && v.bid == 99 && v.ask == 101 && v.cum_volume == 10 && v.bid_qty == 4 && v.ask_qty == 6);
     Tick quoteOnly; quoteOnly.idx = 3; quoteOnly.bid = 98; quoteOnly.bid_qty = 9;            // bid moved, no trade, no ask
@@ -121,12 +137,13 @@ static void testPipeline() {
     FeedPipeline pipe(index, quotes, candles, [&](const ClosedBar& b) { bars.push_back(b); });
     TextRowAdapter a(p);
 
-    std::vector<TextRow> b1{row(100, 2000, 10, "15-10-2026 09:15:01", 1, 1999, 2001, 5, 5),
-                            row(100, NAN, NAN, nullptr, NAN, 1998, 2002, 7, 7),             // quote-only
-                            row(100, 2005, 15, "15-10-2026 09:15:30", 2),
-                            row(555, 300, 1, "15-10-2026 09:15:40", 1, 299, 301)};          // not in the master: overflow id
+    std::vector<TextRow> b1{depth(row(100, 2000, 10, "15-10-2026 09:15:01", 1999, 2001, 5, 5), {3, 0, 0, 0, 0}, {1, 0, 0, 0, 0}),   // di +0.5
+                            depth(row(100, NAN, NAN, nullptr, 1998, 2002, 7, 7), {9, 0, 0, 0, 0}, {1, 0, 0, 0, 0}),  // quote-only: no di
+                            depth(row(100, 2000, 10, "15-10-2026 09:15:01"), {1, 0, 0, 0, 0}, {3, 0, 0, 0, 0}),     // repeat, book moved: di -0.5
+                            depth(row(100, 2005, 15, "15-10-2026 09:15:30"), {1, 0, 0, 0, 0}, {0, 0, 0, 0, 0}),     // di +1
+                            row(555, 300, 1, "15-10-2026 09:15:40", 299, 301)};          // not in the master: overflow id
     a.deliver(b1, pipe);
-    std::vector<TextRow> b2{row(100, 2003, 20, "15-10-2026 09:16:20", 1)};                  // moves the clock: 09:15 bars close
+    std::vector<TextRow> b2{row(100, 2003, 20, "15-10-2026 09:16:20")};                  // moves the clock: 09:15 bars close
     a.deliver(b2, pipe);
 
     Quote v;
@@ -136,7 +153,8 @@ static void testPipeline() {
     const ClosedBar* b100 = nullptr;
     for (auto& b : bars) if (b.token == 100) b100 = &b;
     CHECK(b100 && b100->open == 2000 && b100->high == 2005 && b100->low == 2000 && b100->close == 2005 && b100->volume == 5 && b100->start == start);
-    CHECK(candles.stats().trades == 4 && pipe.overflow() == 0 && pipe.batches() == 2);
+    CHECK(b100 && std::fabs(b100->di - 1.0) < 1e-6);                                       // +0.5 - 0.5 (repeat) + 1
+    CHECK(candles.stats().trades == 5 && candles.stats().repeats == 1 && pipe.overflow() == 0 && pipe.batches() == 2);
 }
 
 static void testTokenIds() {

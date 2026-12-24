@@ -25,8 +25,8 @@ namespace algo {
 struct Quote {                    // what a reader gets: 56 bytes of payload (+ the version it was read at)
     int64_t ltp = 0, bid = 0, ask = 0;
     int64_t cum_volume = 0, time_ns = 0;
-    int32_t ltq = 0, bid_qty = 0, ask_qty = 0;
-    int32_t _pad = 0;
+    int32_t bid_qty = 0, ask_qty = 0;
+    int32_t _pad[2] = {0, 0};     // (was ltq: the feed no longer carries it, the Python reads only depth now)
 };
 static_assert(sizeof(Quote) == 56);
 

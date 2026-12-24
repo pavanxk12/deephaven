@@ -27,7 +27,9 @@ struct alignas(64) Tick {
                                // compares (dedup_key, cum_volume) with the token's last trade, as the Python
                                // compares (raw ltt text, vol). Text sources: a hash of the raw text; binary
                                // sources: the low bits of the exchange sequence number or time.
-    int32_t  ltq       = 0;    // last traded quantity (0 = none)
+    float    di        = 0;    // this row's 5-level depth imbalance (sum bidQ - sum askQ) / (sum bidQ + sum askQ),
+                               // 0 for an empty / missing book; the candles sum it per bar. A float is enough: it is
+                               // in [-1, 1] and the bar sums it in double.
     int32_t  bid_qty   = 0;
     int32_t  ask_qty   = 0;
 

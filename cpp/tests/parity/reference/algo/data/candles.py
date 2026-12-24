@@ -2,7 +2,7 @@
 
 `LttParser` and `CandleAggregator` are pure Python (unit tested); `Candles` is the Deephaven plugin around them.
 Output table `candles`: Minute (start of the bar), Symbol, token, Open, High, Low, Close (double, in proper currency
-units), Volume (int64); one row per token per closed bar.
+units), Volume (int64), di (the bar's summed 5-level depth imbalance); one row per token per closed bar.
 
 Cheap on purpose: the feed batch is cleaned and scaled with numpy in one pass, only the surviving rows reach the
 Python state machine; the stored table has numbers only (the Symbol text is joined from a small static table, not stored
@@ -25,7 +25,10 @@ from algo.core.plugin import Plugin
 from algo.core.timeframe import format_timeframe, parse_timeframe
 
 CandleSink = Callable[[int, int, float, float, float, float, int, float], None]
-# (token, minute_epoch, open, high, low, close, volume, cvd)
+# (token, minute_epoch, open, high, low, close, volume, di)
+
+DEPTH_BIDS = ("b0q", "b1q", "b2q", "b3q", "b4q")
+DEPTH_ASKS = ("a0q", "a1q", "a2q", "a3q", "a4q")
 
 
 class LttParser:
@@ -71,22 +74,16 @@ class CandleAggregator:
     past it. Volume per candle is the difference of the feed's cumulative volume. Late ticks are ignored.
     Ticks before `start_min` (epoch seconds of the first bar) build no candle (only cumulative volume is tracked).
 
-    CVD (cumulative volume delta): the tick-rule running total of `ltq` (the size of each individual trade) --
-    added when a trade prints above the previous trade's price (buy-side), subtracted when it prints below
-    (sell-side), and credited to whichever side the last price move was when it prints unchanged. It is a plain
-    running total per token, anchored at 0 from this aggregator's own creation -- since a fresh Candles plugin
-    instance is built at the start of each trading day (day_auto), CVD is naturally anchored to the day with no
-    separate reset logic needed. Each closed candle carries the CVD value as of that bar's close.
+    DI (depth imbalance): every feed row's (bidQ - askQ) / (bidQ + askQ) over the 5 depth levels, summed over the bar.
+    A new trade adds its di to the bar it opens or continues; a depth-only update (same ltt and vol, the book moved)
+    adds its di to the token's open bar. Each closed candle carries the sum of the bar's di.
     """
 
     def __init__(self, emit: CandleSink, start_min: int, bucket: int = 60):
         self.emit, self.start_min, self.bucket = emit, start_min, bucket
-        self._cur: dict[int, list] = {}        # token -> [minute, o, h, l, c, cum_vol, first_vol]
+        self._cur: dict[int, list] = {}        # token -> [minute, o, h, l, c, cum_vol, first_vol, di_sum]
         self._prev_cum: dict[int, int] = {}    # token -> cumulative volume at the end of the last closed candle
         self._seen: dict[int, tuple] = {}      # token -> (ltt, vol) of the last trade seen
-        self._last_price: dict[int, float] = {}   # token -> previous trade's price, for the tick rule
-        self._last_dir: dict[int, int] = {}        # token -> +1 / -1, the last tick's direction (0 until known)
-        self._cvd: dict[int, float] = {}           # token -> running cumulative volume delta, since day start
 
     def is_new(self, token: int, ltt: str, vol: int) -> bool:
         return self._seen.get(token) != (ltt, vol)
@@ -94,13 +91,13 @@ class CandleAggregator:
     def mark(self, token: int, ltt: str, vol: int) -> None:
         self._seen[token] = (ltt, vol)
 
-    def tick(self, token: int, price: float, vol: int, ltt_sec: int, ltq: float = 0.0) -> None:
-        last = self._last_price.get(token)
-        direction = self._last_dir.get(token, 0) if last is None or price == last else (1 if price > last else -1)
-        self._last_dir[token] = direction
-        self._last_price[token] = price
-        if ltq:
-            self._cvd[token] = self._cvd.get(token, 0.0) + direction * ltq
+    def add_di(self, token: int, di: float) -> None:
+        """A depth-only update: its di goes to the token's open bar (none open yet: dropped)."""
+        c = self._cur.get(token)
+        if c is not None:
+            c[7] += di
+
+    def tick(self, token: int, price: float, vol: int, ltt_sec: int, di: float = 0.0) -> None:
         minute = int(ltt_sec // self.bucket * self.bucket)
         if minute < self.start_min:
             self._prev_cum[token] = vol
@@ -110,7 +107,7 @@ class CandleAggregator:
             self._close(token, self._cur.pop(token))
             c = None
         if c is None:
-            self._cur[token] = [minute, price, price, price, price, vol, vol]
+            self._cur[token] = [minute, price, price, price, price, vol, vol, di]
         elif minute == c[0]:
             if price > c[2]:
                 c[2] = price
@@ -118,6 +115,7 @@ class CandleAggregator:
                 c[3] = price
             c[4] = price
             c[5] = vol
+            c[7] += di
         # minute < c[0]: late / out-of-order tick, ignored
 
     def flush(self, cutoff_min: int) -> None:
@@ -126,9 +124,9 @@ class CandleAggregator:
             self._close(token, self._cur.pop(token))
 
     def _close(self, token: int, c: list) -> None:
-        minute, o, h, l, cl, cum, first_vol = c
+        minute, o, h, l, cl, cum, first_vol, di = c
         base = self._prev_cum.get(token, first_vol)
-        self.emit(token, minute, o, h, l, cl, max(cum - base, 0), self._cvd.get(token, 0.0))
+        self.emit(token, minute, o, h, l, cl, max(cum - base, 0), di)
         self._prev_cum[token] = cum
 
 
@@ -136,10 +134,10 @@ class Candles(Plugin):
     name = "candles"
     requires = ("master",)
 
-    COLS = ["token", "ltp", "vol", "ltt", "ltq"]
+    COLS = ["token", "ltp", "vol", "ltt", *DEPTH_BIDS, *DEPTH_ASKS]
     GRACE_S = 10          # a minute is closed this many seconds after its end
     SLOW_BATCH_MS = 250   # a feed batch that takes longer than this holds up every table in the update cycle: say so
-    ROW_BYTES = 64        # one candle row: Minute, token, Open, High, Low, Close, Volume, CVD (8 bytes each)
+    ROW_BYTES = 64        # one candle row: Minute, token, Open, High, Low, Close, Volume, di (8 bytes each)
     WARN_MB = 500         # say so loudly when a full session of candles is likely to take more than this
 
     def __init__(self, timeframe: str = "1min", multiplier: float | None = None, *, symbols=None, kind: str | None = None,
@@ -185,16 +183,16 @@ class Candles(Plugin):
         writer = DynamicTableWriter({
             "MinuteEpoch": dht.int64, "token": dht.int64,
             "Open": dht.double, "High": dht.double, "Low": dht.double, "Close": dht.double, "Volume": dht.int64,
-            "CVD": dht.double,
+            "di": dht.double,
         })
         app.shared["candle_seconds"] = self.bucket          # read by plugins that follow `candles`, before they are told
         app.publish("candles", writer.table
                     .natural_join(symbol_table(symbol_of, self.tokens), on="token", joins="Symbol")
                     .view(["Minute = epochSecondsToInstant(MinuteEpoch)", "Symbol", "token",
-                           "Open", "High", "Low", "Close", "Volume", "CVD"]))
+                           "Open", "High", "Low", "Close", "Volume", "di"]))
 
-        def emit(token, minute, o, h, l, c, vol, cvd):
-            writer.write_row(minute, token, float(o), float(h), float(l), float(c), int(vol), float(cvd))
+        def emit(token, minute, o, h, l, c, vol, di):
+            writer.write_row(minute, token, float(o), float(h), float(l), float(c), int(vol), float(di))
             self.rows += 1
 
         b = self.bucket
@@ -236,18 +234,17 @@ class Candles(Plugin):
             self._allowed = allowed
 
     def _clean(self, ch: dict):
-        """One feed batch -> (tokens, prices, volumes, ltt strings, ltq) of the usable rows, as plain Python lists.
+        """One feed batch -> (tokens, prices, volumes, ltt strings, di) of the usable rows, as plain Python lists.
 
         Everything numeric is done on whole arrays: null / NaN / infinite / non-positive prices, negative volumes,
         missing times, tokens outside the wanted set, the per-contract scale and the rounding. Only survivors are
-        turned into Python objects. A bad/missing ltq (the trade-size CVD is built from) does not drop the row --
-        it is just clamped to 0, same as a tick with no size behind it."""
+        turned into Python objects. di = (bidQ - askQ) / (bidQ + askQ) over the 5 levels; a null or negative quantity
+        counts as 0, and an empty book gives di 0 -- a bad depth never drops the row."""
         tok = np.asarray(ch["token"]).astype(np.int64, copy=False)
         ltp = np.asarray(ch["ltp"], dtype=np.float64)
         vol = np.asarray(ch["vol"], dtype=np.float64)
         lt = np.asarray(ch["ltt"], dtype=object)
-        ltq = np.asarray(ch["ltq"], dtype=np.float64) if "ltq" in ch else np.zeros(len(tok))
-        ltq = np.where(np.isfinite(ltq) & (ltq > 0), ltq, 0.0)
+        di = self._di(ch, len(tok))
         size = len(self._scale_arr)
         inside = (tok >= 0) & (tok < size)
         ok = np.isfinite(ltp) & (ltp > 0) & np.isfinite(vol) & (vol >= 0) & np.not_equal(lt, None)
@@ -259,18 +256,35 @@ class Candles(Plugin):
         price = np.round(ltp * scale, self.decimals)
         ok &= price > 0                                   # the multiplier must not round a price to zero
         idx = np.flatnonzero(ok)
-        return (tok[idx].tolist(), price[idx].tolist(), vol[idx].astype(np.int64).tolist(), lt[idx].tolist(), ltq[idx].tolist())
+        return (tok[idx].tolist(), price[idx].tolist(), vol[idx].astype(np.int64).tolist(), lt[idx].tolist(), di[idx].tolist())
 
-    def _feed(self, agg: CandleAggregator, tok: int, price: float, vol: int, lt, ltq: float = 0.0) -> int | None:
-        """One clean row -> the aggregator. Returns the tick's time, or None if it was a repeat / unreadable time."""
+    @staticmethod
+    def _di(ch: dict, n: int) -> np.ndarray:
+        """(sum of b0q..b4q - sum of a0q..a4q) / (both sums) per row, on whole arrays; 0 where the book is empty or missing."""
+        def side(cols):
+            s = np.zeros(n)
+            for c in cols:
+                if c in ch:
+                    q = np.asarray(ch[c], dtype=np.float64)
+                    s += np.where(np.isfinite(q) & (q > 0), q, 0.0)       # null int (MIN_INT) / NaN -> 0
+            return s
+        b, a = side(DEPTH_BIDS), side(DEPTH_ASKS)
+        t = b + a
+        return np.divide(b - a, t, out=np.zeros(n), where=t > 0)
+
+    def _feed(self, agg: CandleAggregator, tok: int, price: float, vol: int, lt, di: float = 0.0) -> int | None:
+        """One clean row -> the aggregator. Returns the tick's time, or None if it was a repeat / unreadable time.
+        A repeat (same ltt and vol: only the book moved) still adds its di to the open bar."""
         try:
             if not agg.is_new(tok, lt, vol):
+                if di:
+                    agg.add_di(tok, di)
                 return None
             sec = self._parse(lt)
             if sec is None:
                 return None
             agg.mark(tok, lt, vol)
-            agg.tick(tok, price, vol, sec, ltq)
+            agg.tick(tok, price, vol, sec, di)
             return sec
         except Exception as e:                            # one bad row must never stop the listener
             self.skipped += 1
@@ -278,7 +292,7 @@ class Candles(Plugin):
                 self.log.warning("tick skipped (%d so far) token=%r: %r", self.skipped, tok, e)
             return None
 
-    def _tick(self, agg: CandleAggregator, tok, ltp, vol, lt, ltq: float = 0.0) -> int | None:
+    def _tick(self, agg: CandleAggregator, tok, ltp, vol, lt, di: float = 0.0) -> int | None:
         """One raw feed row (scalars) -> the aggregator; the same rules as `_clean`, for single rows and tests.
         Nothing a feed row contains can raise out of here: a bad row is counted and skipped."""
         try:
@@ -290,8 +304,8 @@ class Candles(Plugin):
             price = round(float(ltp) * self.scale_of.get(tok, self.scale), self.decimals)
             if not good_price(price):                  # the multiplier rounded it to zero
                 return None
-            ltq = float(ltq) if ltq and np.isfinite(ltq) and ltq > 0 else 0.0
-            return self._feed(agg, tok, price, vol, lt, ltq)
+            di = float(di) if di and np.isfinite(di) else 0.0
+            return self._feed(agg, tok, price, vol, lt, di)
         except Exception as e:
             self.skipped += 1
             if self.skipped <= 10 or self.skipped % 1000 == 0:
@@ -304,8 +318,8 @@ class Candles(Plugin):
         for ch in (update.added(self.COLS), update.modified(self.COLS)):
             if ch is None:
                 continue
-            for tok, price, vol, lt, ltq in zip(*self._clean(ch)):
-                sec = self._feed(agg, tok, price, vol, lt, ltq)
+            for tok, price, vol, lt, di in zip(*self._clean(ch)):
+                sec = self._feed(agg, tok, price, vol, lt, di)
                 if sec is not None and sec > latest:
                     latest = sec
         if latest:

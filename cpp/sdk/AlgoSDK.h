@@ -24,7 +24,8 @@
 #include <cstdlib>
 #include <cstring>
 
-static constexpr uint32_t ALGO_SDK_API_VERSION = 2;   // 2: find (exact) / find_fut / find_spot / find_opt / moneyness / step_strike, INDEX
+static constexpr uint32_t ALGO_SDK_API_VERSION = 3;   // 3: AlgoBar.cvd -> di (depth imbalance), AlgoQuote.ltq removed
+                                                      // 2: find (exact) / find_fut / find_spot / find_opt / moneyness / step_strike, INDEX
 
 #define ALGO_EXPORT __attribute__((visibility("default")))
 
@@ -92,8 +93,7 @@ struct alignas(64) AlgoQuote {
     int64_t  ask        = 0;
     int32_t  bid_qty    = 0;
     int32_t  ask_qty    = 0;
-    int32_t  ltq        = 0;     // last traded quantity
-    int32_t  _pad       = 0;
+    int32_t  _pad[2]    = {0, 0};
     int64_t  cum_volume = 0;
     int64_t  ltt_ns     = 0;     // last trade time, epoch nanoseconds
 };
@@ -111,7 +111,7 @@ struct alignas(64) AlgoBar {
     int64_t  low          = 0;
     int64_t  close        = 0;
     int64_t  volume       = 0;   // traded inside the bar
-    int64_t  cvd          = 0;   // day-anchored cumulative volume delta (tick rule), as the Python CVD column
+    double   di           = 0;   // the bar's summed 5-level depth imbalance, as the Python candles' di column
 };
 static_assert(sizeof(AlgoBar) == 64, "AlgoBar is one cache line");
 
